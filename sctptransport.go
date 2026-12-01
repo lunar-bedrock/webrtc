@@ -584,3 +584,18 @@ func (r *SCTPTransport) GetSctpInit() []byte {
 
 	return r.localSctpInit
 }
+
+// Cork holds new data channel messages until Uncork, so the messages sent meanwhile can
+// share SCTP packets. Each message stays a separate message.
+func (r *SCTPTransport) Cork() {
+	if association := r.association(); association != nil {
+		association.Cork()
+	}
+}
+
+// Uncork sends the messages held since Cork.
+func (r *SCTPTransport) Uncork() {
+	if association := r.association(); association != nil {
+		association.Uncork()
+	}
+}
