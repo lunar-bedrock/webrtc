@@ -636,6 +636,8 @@ func TestSCTPTransportCork(t *testing.T) {
 	dc.OnOpen(func() { close(opened) })
 	require.NoError(t, signalPair(offer, answer))
 	<-opened
+	// Any other writer wake-up sends held DATA too, so start once the open's delayed SACK (200 ms) is sent.
+	time.Sleep(300 * time.Millisecond)
 
 	offer.SCTP().Cork()
 	for _, msg := range []string{"a", "bb", "ccc"} {
