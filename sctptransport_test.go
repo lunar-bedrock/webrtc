@@ -617,7 +617,7 @@ func TestMaxMessageSizeSignaling(t *testing.T) {
 	})
 }
 
-// Messages sent while the SCTP transport is corked arrive only after Uncork, each as its own message.
+// On a quiet association, small messages sent while corked arrive only after Uncork, each as its own message.
 func TestSCTPTransportCork(t *testing.T) {
 	lim := test.TimeOut(time.Second * 10)
 	defer lim.Stop()
