@@ -584,3 +584,18 @@ func (r *SCTPTransport) GetSctpInit() []byte {
 
 	return r.localSctpInit
 }
+
+// Cork lets new data channel messages wait for Uncork so they can share SCTP packets. It is
+// best effort: a full packet, other association traffic or EnableDataChannelBlockWrite sends them sooner.
+func (r *SCTPTransport) Cork() {
+	if association := r.association(); association != nil {
+		association.Cork()
+	}
+}
+
+// Uncork sends the messages held since Cork.
+func (r *SCTPTransport) Uncork() {
+	if association := r.association(); association != nil {
+		association.Uncork()
+	}
+}

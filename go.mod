@@ -33,3 +33,5 @@ require (
 	golang.org/x/sys v0.41.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
+
+replace github.com/pion/sctp => github.com/lunar-bedrock/sctp v1.12.2-0.20261201171759-d799289e534b
