@@ -20,8 +20,8 @@ github.com/google/go-cmp v0.5.5/go.mod h1:v8dTdLbMG2kIc/vJvl+f65V22dbkXbowE6jgT/
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
 github.com/hpcloud/tail v1.0.0/go.mod h1:ab1qPbhIpdTxEkNHXyeSf5vhxWSCs/tWer42PpOxQnU=
-github.com/lunar-bedrock/sctp v1.12.2-0.20261201154225-7656ba6a8f4d h1:pDweoE1u84q6HFr8KEeG+YDB2Lp+dKwaEpDNItZ7x88=
-github.com/lunar-bedrock/sctp v1.12.2-0.20261201154225-7656ba6a8f4d/go.mod h1:+lrF9pgQonc0JWC3FU9pzFJAl33eJY24uf0chnDY/38=
+github.com/lunar-bedrock/sctp v1.12.2-0.20261201171759-d799289e534b h1:JM2dAJt8bNy8jijVmFrPygwlNXyu9ncBOUCeGkbuWq8=
+github.com/lunar-bedrock/sctp v1.12.2-0.20261201171759-d799289e534b/go.mod h1:+lrF9pgQonc0JWC3FU9pzFJAl33eJY24uf0chnDY/38=
 github.com/nxadm/tail v1.4.4/go.mod h1:kenIhsEOeOJmVchQTgglprH7qJGnHDVpk1VPCcaMI8A=
 github.com/nxadm/tail v1.4.8 h1:nPr65rt6Y5JFSKQO7qToXr7pePgD6Gwiw05lkbyAQTE=
 github.com/nxadm/tail v1.4.8/go.mod h1:+ncqLTQzXmGhMZNUePPaPqPvBxHAIsmXswZKocGu+AU=
