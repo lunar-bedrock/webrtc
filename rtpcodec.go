@@ -4,11 +4,10 @@
 package webrtc
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 
-	"github.com/pion/webrtc/v4/internal/fmtp"
+	"github.com/pion/webrtc/v5/internal/fmtp"
 )
 
 // RTPCodecType determines the type of a codec.
@@ -84,6 +83,8 @@ type RTPCodecParameters struct {
 	PayloadType PayloadType
 
 	statsID string
+	// Resolved when the codec is registered or negotiated; nil means no valid apt.
+	rtxPayloadType *PayloadType
 }
 
 // RTPParameters is a list of negotiated codecs and header extensions
@@ -193,11 +194,33 @@ func codecParametersFuzzySearchParsed(
 	return RTPCodecParameters{}, codecMatchNone
 }
 
+// Given an RTX CodecParameters, return the payload type of the codec it
+// repairs, taken from the apt parameter defined by RFC 4588.
+func rtxAssociatedPayloadType(codec RTPCodecParameters) (PayloadType, bool) {
+	if !strings.EqualFold(codec.MimeType, MimeTypeRTX) {
+		return 0, false
+	}
+
+	parsed := fmtp.Parse(codec.MimeType, codec.ClockRate, codec.Channels, codec.SDPFmtpLine)
+
+	return rtxAssociatedPayloadTypeFromFMTP(parsed)
+}
+
+func rtxAssociatedPayloadTypeFromFMTP(parsed fmtp.FMTP) (PayloadType, bool) {
+	aptPayload, _ := parsed.Parameter("apt")
+
+	payloadType, err := strconv.Atoi(aptPayload)
+	if err != nil || payloadType < 0 || payloadType > 255 {
+		return 0, false
+	}
+
+	return PayloadType(payloadType), true
+}
+
 // Given a CodecParameters find the RTX CodecParameters if one exists.
 func findRTXPayloadType(needle PayloadType, haystack []RTPCodecParameters) PayloadType {
-	aptStr := fmt.Sprintf("apt=%d", needle)
 	for _, c := range haystack {
-		if aptStr == c.SDPFmtpLine {
+		if associated, ok := rtxAssociatedPayloadType(c); ok && associated == needle {
 			return c.PayloadType
 		}
 	}
@@ -214,20 +237,32 @@ func primaryPayloadTypeForRTXExists(needle RTPCodecParameters, haystack []RTPCod
 		return
 	}
 
+	return primaryPayloadTypeForRTXExistsParsed(
+		needle,
+		fmtp.Parse(needle.MimeType, needle.ClockRate, needle.Channels, needle.SDPFmtpLine),
+		haystack,
+	)
+}
+
+// primaryPayloadTypeForRTXExistsParsed is primaryPayloadTypeForRTXExists for a needle
+// whose fmtp line is already parsed.
+func primaryPayloadTypeForRTXExistsParsed(
+	needle RTPCodecParameters,
+	needleFmtp fmtp.FMTP,
+	haystack []RTPCodecParameters,
+) (isRTX bool, primaryExists bool) {
+	if !strings.EqualFold(needle.MimeType, MimeTypeRTX) {
+		return
+	}
+
 	isRTX = true
-	parsed := fmtp.Parse(needle.MimeType, needle.ClockRate, needle.Channels, needle.SDPFmtpLine)
-	aptPayload, ok := parsed.Parameter("apt")
+	primaryPayloadType, ok := rtxAssociatedPayloadTypeFromFMTP(needleFmtp)
 	if !ok {
 		return
 	}
 
-	primaryPayloadType, err := strconv.Atoi(aptPayload)
-	if err != nil || primaryPayloadType < 0 || primaryPayloadType > 255 {
-		return
-	}
-
 	for _, c := range haystack {
-		if c.PayloadType == PayloadType(primaryPayloadType) {
+		if c.PayloadType == primaryPayloadType {
 			primaryExists = true
 
 			return
@@ -242,6 +277,24 @@ func filterUnattachedRTX(codecs []RTPCodecParameters) []RTPCodecParameters {
 	for i := len(codecs) - 1; i >= 0; i-- {
 		c := codecs[i]
 		if isRTX, primaryExists := primaryPayloadTypeForRTXExists(c, codecs); isRTX && !primaryExists {
+			// no primary for RTX, remove the RTX
+			codecs = append(codecs[:i], codecs[i+1:]...)
+		}
+	}
+
+	return codecs
+}
+
+// filterUnattachedRTXParsed is filterUnattachedRTX for codecs whose fmtp lines are
+// already parsed. Unlike filterUnattachedRTX it does not modify the passed slice.
+func filterUnattachedRTXParsed(codecs []RTPCodecParameters, codecsFmtp []fmtp.FMTP) []RTPCodecParameters {
+	// make a copy as this slice is modified, the passed one is owned by the MediaEngine
+	codecs = append([]RTPCodecParameters{}, codecs...)
+
+	// codecs are only removed at or after i, so codecsFmtp[i] still belongs to codecs[i]
+	for i := len(codecs) - 1; i >= 0; i-- {
+		isRTX, primaryExists := primaryPayloadTypeForRTXExistsParsed(codecs[i], codecsFmtp[i], codecs)
+		if isRTX && !primaryExists {
 			// no primary for RTX, remove the RTX
 			codecs = append(codecs[:i], codecs[i+1:]...)
 		}

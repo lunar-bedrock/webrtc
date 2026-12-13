@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,7 +17,7 @@ import (
 	"github.com/pion/interceptor"
 	"github.com/pion/rtp"
 	"github.com/pion/transport/v5/test"
-	"github.com/pion/webrtc/v4/pkg/media"
+	"github.com/pion/webrtc/v5/pkg/media"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,10 +41,12 @@ func Test_TrackLocalStatic_NoCodecIntersection(t *testing.T) {
 		noCodecPC, err := NewAPI(WithMediaEngine(&MediaEngine{})).NewPeerConnection(Configuration{})
 		assert.NoError(t, err)
 
-		_, err = pc.AddTrack(track)
+		sender, err := pc.AddTrack(track)
 		assert.NoError(t, err)
 
-		assert.ErrorIs(t, signalPair(pc, noCodecPC), ErrUnsupportedCodec)
+		assert.NoError(t, signalPair(pc, noCodecPC))
+		assert.False(t, sender.hasSent())
+		assert.Equal(t, RTPTransceiverDirectionInactive, pc.GetTransceivers()[0].getCurrentDirection())
 
 		closePairNow(t, noCodecPC, pc)
 	})
@@ -145,6 +148,8 @@ func Test_TrackLocalStatic_PayloadType(t *testing.T) {
 
 	onTrackFired, onTrackFiredFunc := context.WithCancel(context.Background())
 	offerer.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
+		_, _, readErr := track.ReadRTP()
+		assert.NoError(t, readErr)
 		assert.Equal(t, track.PayloadType(), PayloadType(100))
 		assert.Equal(t, track.Codec().RTPCodecCapability.MimeType, "video/VP8")
 
@@ -304,9 +309,6 @@ func Test_TrackLocalStatic_Padding(t *testing.T) {
 	onTrackFired, onTrackFiredFunc := context.WithCancel(context.Background())
 
 	offerer.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
-		assert.Equal(t, track.PayloadType(), PayloadType(100))
-		assert.Equal(t, track.Codec().RTPCodecCapability.MimeType, "video/VP8")
-
 		for range 20 {
 			// Padding payload
 			p, _, e := track.ReadRTP()
@@ -315,6 +317,9 @@ func Test_TrackLocalStatic_Padding(t *testing.T) {
 			assert.Equal(t, p.PaddingSize, byte(255))
 			assert.Equal(t, p.Header.PaddingSize, byte(255))
 		}
+
+		assert.Equal(t, track.PayloadType(), PayloadType(100))
+		assert.Equal(t, track.Codec().RTPCodecCapability.MimeType, "video/VP8")
 
 		onTrackFiredFunc()
 	})
@@ -402,12 +407,14 @@ func Test_TrackLocalStatic_Payloader(t *testing.T) {
 	_, err = offerer.AddTrack(track)
 	assert.NoError(t, err)
 
-	assert.NoError(t, signalPair(offerer, answerer))
-
 	onTrackFired, onTrackFiredFunc := context.WithCancel(context.Background())
-	answerer.OnTrack(func(*TrackRemote, *RTPReceiver) {
+	answerer.OnTrack(func(remote *TrackRemote, _ *RTPReceiver) {
+		_, _, readErr := remote.ReadRTP()
+		assert.NoError(t, readErr)
 		onTrackFiredFunc()
 	})
+
+	assert.NoError(t, signalPair(offerer, answerer))
 
 	sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{track})
 
@@ -549,8 +556,10 @@ var errWriteBoom = errors.New("fake write failure")
 
 type errWriter struct{}
 
-func (errWriter) WriteRTP(_ *rtp.Header, _ []byte) (int, error) { return 0, errWriteBoom }
-func (errWriter) Write(_ []byte) (int, error)                   { return 0, nil }
+func (errWriter) WriteRTP(_ *rtp.Header, _ []byte) (int, error) {
+	return 0, &net.OpError{Op: "write", Net: "udp", Err: errWriteBoom}
+}
+func (errWriter) Write(_ []byte) (int, error) { return 0, nil }
 
 func Test_TrackLocalStaticRTP_writeRTP_ReturnsError(t *testing.T) {
 	track, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "id", "stream")
@@ -570,6 +579,9 @@ func Test_TrackLocalStaticRTP_writeRTP_ReturnsError(t *testing.T) {
 	err = track.writeRTP(pkt)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), errWriteBoom.Error())
+	require.ErrorIs(t, err, errWriteBoom)
+	var writeErr *net.OpError
+	require.ErrorAs(t, err, &writeErr)
 }
 
 func Test_TrackLocalStaticRTP_Write_UnmarshalError(t *testing.T) {

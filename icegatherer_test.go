@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/ice/v4"
+	"github.com/pion/ice/v5"
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/transport/v5/vnet"
-	"github.com/pion/turn/v5"
+	"github.com/pion/turn/v6"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -42,6 +42,12 @@ func TestNewICEGatherer_Success(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, ICEGathererStateNew, gatherer.State())
 
+	initialParams, err := gatherer.GetLocalParameters()
+	require.NoError(t, err)
+	assert.NotEmpty(t, initialParams.UsernameFragment)
+	assert.NotEmpty(t, initialParams.Password)
+	assert.Equal(t, ICEGathererStateNew, gatherer.State())
+
 	gatherFinished := make(chan struct{})
 	gatherer.OnLocalCandidate(func(i *ICECandidate) {
 		if i == nil {
@@ -55,6 +61,7 @@ func TestNewICEGatherer_Success(t *testing.T) {
 
 	params, err := gatherer.GetLocalParameters()
 	assert.NoError(t, err)
+	assert.Equal(t, initialParams, params)
 
 	assert.NotEmpty(t, params.UsernameFragment, "Empty local username frag")
 	assert.NotEmpty(t, params.Password, "Empty local password")
@@ -64,6 +71,39 @@ func TestNewICEGatherer_Success(t *testing.T) {
 	assert.NotEmpty(t, candidates, "No candidates gathered")
 
 	assert.NoError(t, gatherer.Close())
+}
+
+func TestICEGatherer_UDPMuxSrflx(t *testing.T) {
+	report := test.CheckRoutines(t)
+	defer report()
+
+	listenConfig := net.ListenConfig{}
+	stunConn, err := listenConfig.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	server, err := turn.NewServer(turn.ServerConfig{PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: stunConn}}})
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, server.Close()) }()
+
+	muxConn, err := listenConfig.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	mux := NewICEUniversalUDPMux(nil, muxConn, 0)
+	defer func() { assert.NoError(t, mux.Close()) }()
+
+	se := SettingEngine{}
+	se.SetNetworkTypes([]NetworkType{NetworkTypeUDP4})
+	se.SetIncludeLoopbackCandidate(true)
+	se.SetICEUDPMux(mux)
+	se.SetICEUDPMuxSrflx(mux)
+
+	for range 2 {
+		candidates := gatherCandidatesWithSettingEngine(t, se, ICEGatherOptions{ICEServers: []ICEServer{{URLs: []string{"stun:" + stunConn.LocalAddr().String()}}}})
+		var types []ICECandidateType
+		for _, candidate := range candidates {
+			types = append(types, candidate.Typ)
+			assert.Equal(t, muxConn.LocalAddr().String(), fmt.Sprintf("%s:%d", candidate.Address, candidate.Port))
+		}
+		assert.ElementsMatch(t, []ICECandidateType{ICECandidateTypeHost, ICECandidateTypeSrflx}, types)
+	}
 }
 
 func TestICEGather_mDNSCandidateGathering(t *testing.T) {
@@ -129,184 +169,6 @@ func TestICEGatherer_updateServers(t *testing.T) {
 	assert.Equal(t, 1, gatherer.validatedServersCount())
 
 	assert.NoError(t, gatherer.Close())
-}
-
-func TestLegacyNAT1To1AddressRewriteRules(t *testing.T) {
-	t.Run("empty", func(t *testing.T) {
-		assert.Empty(t, legacyNAT1To1AddressRewriteRules(nil, ice.CandidateTypeHost))
-	})
-
-	t.Run("mapping and catch-all", func(t *testing.T) {
-		ips := []string{
-			"1.2.3.4/10.0.0.1",
-			"5.6.7.8/10.0.0.2",
-			"9.9.9.9",
-		}
-		rules := legacyNAT1To1AddressRewriteRules(ips, ice.CandidateTypeServerReflexive)
-
-		assert.Equal(t, []ice.AddressRewriteRule{
-			{
-				External:        []string{"1.2.3.4"},
-				Local:           "10.0.0.1",
-				AsCandidateType: ice.CandidateTypeServerReflexive,
-			},
-			{
-				External:        []string{"5.6.7.8"},
-				Local:           "10.0.0.2",
-				AsCandidateType: ice.CandidateTypeServerReflexive,
-			},
-			{
-				External: []string{
-					"1.2.3.4",
-					"5.6.7.8",
-					"9.9.9.9",
-				},
-				AsCandidateType: ice.CandidateTypeServerReflexive,
-			},
-		}, rules)
-	})
-}
-
-func TestLegacyNAT1To1AddressRewriteRulesVNet(t *testing.T) { //nolint:cyclop
-	lim := test.TimeOut(time.Second * 10)
-	defer lim.Stop()
-
-	report := test.CheckRoutines(t)
-	defer report()
-
-	const (
-		externalIP = "203.0.113.1"
-		localIP    = "10.0.0.1"
-	)
-
-	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "10.0.0.0/24", LoggerFactory: logging.NewDefaultLoggerFactory()})
-	assert.NoError(t, err)
-
-	nw, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{localIP}})
-	assert.NoError(t, err)
-	assert.NoError(t, router.AddNet(nw))
-	assert.NoError(t, router.Start())
-	defer func() {
-		assert.NoError(t, router.Stop())
-	}()
-
-	run := func(candidateType ICECandidateType) []ICECandidate {
-		se := SettingEngine{}
-		se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-		se.SetNetworkTypes([]NetworkType{NetworkTypeUDP4})
-		se.SetNet(nw)
-		se.SetNAT1To1IPs([]string{fmt.Sprintf("%s/%s", externalIP, localIP)}, candidateType)
-
-		gatherer, err := NewAPI(WithSettingEngine(se)).NewICEGatherer(ICEGatherOptions{})
-		assert.NoError(t, err)
-		defer func() {
-			assert.NoError(t, gatherer.Close())
-		}()
-
-		done := make(chan struct{})
-		var candidates []ICECandidate
-		gatherer.OnLocalCandidate(func(c *ICECandidate) {
-			if c == nil {
-				close(done)
-			} else {
-				candidates = append(candidates, *c)
-			}
-		})
-
-		assert.NoError(t, gatherer.Gather())
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			assert.Fail(t, "gather did not complete")
-		}
-
-		return candidates
-	}
-
-	t.Run("HostReplace", func(t *testing.T) {
-		candidates := run(ICECandidateTypeHost)
-		assert.NotEmpty(t, candidates)
-
-		var hostAddrs []string
-		for _, c := range candidates {
-			if c.Typ == ICECandidateTypeHost {
-				hostAddrs = append(hostAddrs, c.Address)
-			}
-		}
-
-		assert.NotEmpty(t, hostAddrs, "expected host candidates")
-		assert.Subset(t, hostAddrs, []string{externalIP})
-		for _, addr := range hostAddrs {
-			assert.NotEqual(t, localIP, addr)
-		}
-	})
-
-	t.Run("SrflxAppend", func(t *testing.T) {
-		candidates := run(ICECandidateTypeSrflx)
-		assert.NotEmpty(t, candidates)
-
-		var hostAddrs []string
-		var srflx ICECandidate
-		var haveSrflx bool
-		for _, c := range candidates {
-			switch c.Typ {
-			case ICECandidateTypeHost:
-				hostAddrs = append(hostAddrs, c.Address)
-			case ICECandidateTypeSrflx:
-				srflx = c
-				haveSrflx = true
-			default:
-			}
-		}
-
-		assert.NotEmpty(t, hostAddrs, "expected host candidates")
-		assert.Contains(t, hostAddrs, localIP)
-		assert.True(t, haveSrflx, "expected srflx candidate")
-		assert.Equal(t, externalIP, srflx.Address)
-	})
-}
-
-func TestICEAddressRewriteRulesWithNAT1To1Conflict(t *testing.T) {
-	lim := test.TimeOut(time.Second * 5)
-	defer lim.Stop()
-
-	report := test.CheckRoutines(t)
-	defer report()
-
-	t.Run("SetterError", func(t *testing.T) {
-		se := SettingEngine{}
-		se.SetNAT1To1IPs([]string{"203.0.113.1"}, ICECandidateTypeHost)
-
-		err := se.SetICEAddressRewriteRules(ICEAddressRewriteRule{External: []string{"198.51.100.1"}, AsCandidateType: ICECandidateTypeHost, Mode: ICEAddressRewriteReplace})
-		assert.ErrorIs(t, err, errAddressRewriteWithNAT1To1)
-	})
-
-	t.Run("RuntimeError", func(t *testing.T) {
-		router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "10.0.0.0/24", LoggerFactory: logging.NewDefaultLoggerFactory()})
-		require.NoError(t, err)
-
-		nw, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"10.0.0.1"}})
-		require.NoError(t, err)
-		require.NoError(t, router.AddNet(nw))
-		require.NoError(t, router.Start())
-		defer func() {
-			assert.NoError(t, router.Stop())
-		}()
-
-		se := SettingEngine{}
-		se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-		se.SetNetworkTypes([]NetworkType{NetworkTypeUDP4})
-		se.SetNet(nw)
-		require.NoError(t, se.SetICEAddressRewriteRules(ICEAddressRewriteRule{External: []string{"198.51.100.2"}, AsCandidateType: ICECandidateTypeHost, Mode: ICEAddressRewriteReplace}))
-		se.SetNAT1To1IPs([]string{"203.0.113.2"}, ICECandidateTypeHost)
-
-		gatherer, err := NewAPI(WithSettingEngine(se)).NewICEGatherer(ICEGatherOptions{})
-		require.NoError(t, err)
-
-		err = gatherer.Gather()
-		assert.ErrorIs(t, err, errAddressRewriteWithNAT1To1)
-		assert.NoError(t, gatherer.Close())
-	})
 }
 
 func gatherCandidatesWithSettingEngine(t *testing.T, se SettingEngine, opts ICEGatherOptions) []ICECandidate {
@@ -1461,7 +1323,7 @@ func TestICEGatherer_DisableActiveTCP(t *testing.T) { //nolint:cyclop
 				return
 			}
 
-			c, err := ice.NewCandidateHost(&ice.CandidateHostConfig{Network: "tcp4", Address: addr.IP.String(), Port: addr.Port, Component: ice.ComponentRTP, TCPType: ice.TCPTypePassive})
+			c, err := ice.NewCandidateHost(&ice.CandidateHostConfig{Network: "tcp4", Address: addr.IP.String(), Port: addr.Port, Component: ice.ComponentRTP, Extensions: []ice.CandidateExtension{{Key: "tcptype", Value: "passive"}}})
 			assert.NoError(t, err)
 			assert.NoError(t, agent.AddRemoteCandidate(c))
 
@@ -2673,7 +2535,7 @@ func startTrickleRenomination(
 	answer, err := answerPC.CreateAnswer(nil)
 	assert.NoError(t, err)
 	assert.NoError(t, answerPC.SetLocalDescription(answer))
-	assert.NoError(t, offerPC.SetRemoteDescription(*answerPC.LocalDescription()))
+	assert.NoError(t, offerPC.SetRemoteDescription(answer))
 
 	assert.NoError(t, offerSender.flushSrflx())
 	assert.NoError(t, answerSender.flushSrflx())

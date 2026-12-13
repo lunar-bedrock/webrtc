@@ -15,6 +15,12 @@ var (
 	// has already been closed.
 	ErrConnectionClosed = errors.New("connection closed")
 
+	// ErrDTLSRestartNotSupported indicates that DTLS restart is unavailable.
+	ErrDTLSRestartNotSupported = errors.New("DTLS restart is not supported")
+
+	// ErrDTLSRestartRequiresICERestart indicates a DTLS restart without new ICE credentials.
+	ErrDTLSRestartRequiresICERestart = errors.New("DTLS restart requires an ICE restart")
+
 	// ErrDataChannelNotOpen indicates an operation executed when the data
 	// channel is not (yet) open.
 	ErrDataChannelNotOpen = errors.New("data channel not open")
@@ -86,10 +92,6 @@ var (
 	// ErrNoRemoteDescription indicates that an operation was rejected because
 	// the remote description is not set.
 	ErrNoRemoteDescription = errors.New("remote description is not set")
-
-	// ErrIncorrectSDPSemantics indicates that the PeerConnection was configured to
-	// generate SDP Answers with different SDP Semantics than the received Offer.
-	ErrIncorrectSDPSemantics = errors.New("remote SessionDescription semantics does not match configuration")
 
 	// ErrIncorrectSignalingState indicates that the signaling state of PeerConnection is not correct.
 	ErrIncorrectSignalingState = errors.New("operation can not be run in current signaling state")
@@ -209,6 +211,7 @@ var (
 
 	errICEConnectionNotStarted        = errors.New("ICE connection not started")
 	errICECandidateTypeUnknown        = errors.New("unknown candidate type")
+	errICECandidateInvalid            = errors.New("ICE candidate must not contain carriage returns or newlines")
 	errICEInvalidConvertCandidateType = errors.New(
 		"cannot convert ice.CandidateType into webrtc.ICECandidateType, invalid type",
 	)
@@ -217,7 +220,6 @@ var (
 	errICERoleUnknown              = errors.New("unknown ICE Role")
 	errICEProtocolUnknown          = errors.New("unknown protocol")
 	errICEGathererNotStarted       = errors.New("gatherer not started")
-	errAddressRewriteWithNAT1To1   = errors.New("address rewrite rules cannot be combined with NAT1To1IPs")
 
 	errNetworkTypeUnknown = errors.New("unknown network type")
 
@@ -230,15 +232,21 @@ var (
 	errPeerConnStateChangeInvalid                     = errors.New("invalid state change op")
 	errPeerConnStateChangeUnhandled                   = errors.New("unhandled state change op")
 	errPeerConnSDPTypeInvalidValueSetLocalDescription = errors.New("invalid SDP type supplied to SetLocalDescription()")
-	errPeerConnRemoteDescriptionWithoutMidValue       = errors.New(
+
+	errPeerConnRemoteOfferDTLSRoleConflict = errors.New(
+		"remote offer conflicts with the configured answering DTLS role",
+	)
+	errPeerConnRemoteDescriptionWithoutMidValue = errors.New(
 		"remoteDescription contained media section without mid value",
 	)
+	errPeerConnRemoteDescriptionDuplicateMid         = errors.New("remoteDescription contained duplicate mid value")
 	errPeerConnRemoteDescriptionNil                  = errors.New("remoteDescription has not been set yet")
 	errMediaSectionHasExplictSSRCAttribute           = errors.New("media section has an explicit SSRC")
 	errPeerConnRemoteSSRCAddTransceiver              = errors.New("could not add transceiver for remote SSRC")
 	errPeerConnSimulcastMidRTPExtensionRequired      = errors.New("mid RTP Extensions required for Simulcast")
 	errPeerConnSimulcastStreamIDRTPExtensionRequired = errors.New("stream id RTP Extensions required for Simulcast")
 	errPeerConnSimulcastIncomingSSRCFailed           = errors.New("incoming SSRC failed Simulcast probing")
+	errPeerConnSimulcastRidNotOffered                = errors.New("answer contains a simulcast rid that was not offered")
 	errPeerConnAddTransceiverFromKindOnlyAcceptsOne  = errors.New(
 		"AddTransceiverFromKind only accepts one RTPTransceiverInit",
 	)
@@ -263,6 +271,7 @@ var (
 	errRTPReceiverReceiveAlreadyCalled        = errors.New("Receive has already been called")
 	errRTPReceiverWithSSRCTrackStreamNotFound = errors.New("unable to find stream for Track with SSRC")
 	errRTPReceiverForRIDTrackStreamNotFound   = errors.New("no trackStreams found for RID")
+	errRTPReceiverForSSRCTrackStreamNotFound  = errors.New("no trackStreams found for SSRC")
 
 	errRTPSenderTrackNil             = errors.New("Track must not be nil")
 	errRTPSenderDTLSTransportNil     = errors.New("DTLSTransport must not be nil")

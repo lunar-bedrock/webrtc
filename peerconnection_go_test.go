@@ -24,8 +24,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/dtls/v3"
-	"github.com/pion/ice/v4"
+	"github.com/pion/dtls/v4"
+	"github.com/pion/ice/v5"
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
@@ -33,9 +33,9 @@ import (
 	"github.com/pion/srtp/v3"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/transport/v5/vnet"
-	"github.com/pion/turn/v5"
-	"github.com/pion/webrtc/v4/internal/util"
-	"github.com/pion/webrtc/v4/pkg/rtcerr"
+	"github.com/pion/turn/v6"
+	"github.com/pion/webrtc/v5/internal/util"
+	"github.com/pion/webrtc/v5/pkg/rtcerr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -460,10 +460,8 @@ func TestPeerConnection_ShutdownNoDTLS(t *testing.T) {
 	dropAllDTLS := func([]byte) bool {
 		return false
 	}
-	offerPC.dtlsTransport.dtlsMatcher = dropAllDTLS
-	answerPC.dtlsTransport.dtlsMatcher = dropAllDTLS
-
-	assert.NoError(t, signalPair(offerPC, answerPC))
+	offerPC.iceTransport.dtlsMatcher = dropAllDTLS
+	answerPC.iceTransport.dtlsMatcher = dropAllDTLS
 
 	iceComplete := make(chan any)
 	answerPC.OnICEConnectionStateChange(func(iceState ICEConnectionState) {
@@ -477,6 +475,8 @@ func TestPeerConnection_ShutdownNoDTLS(t *testing.T) {
 			}
 		}
 	})
+
+	assert.NoError(t, signalPair(offerPC, answerPC))
 
 	<-iceComplete
 	closePairNow(t, offerPC, answerPC)
@@ -879,8 +879,8 @@ func configureMulticastDNS(s *SettingEngine) {
 
 	s.SetNetworkTypes([]NetworkType{NetworkTypeUDP4})
 	s.SetIncludeLoopbackCandidate(true)
-	s.SetIPFilter(func(ip net.IP) bool {
-		return ip.IsLoopback() && ip.To4() != nil
+	s.SetIPFilter(func(info IPFilterInfo) bool {
+		return info.IP.IsLoopback() && info.IP.To4() != nil
 	})
 }
 
@@ -1016,32 +1016,44 @@ func TestICERestart(t *testing.T) {
 	firstOfferCandidates := extractCandidates(offerPC.LocalDescription().SDP)
 	firstAnswerCandidates := extractCandidates(answerPC.LocalDescription().SDP)
 
-	// Use Trickle ICE for ICE Restart
-	offerPC.OnICECandidate(func(c *ICECandidate) {
-		if c != nil {
-			assert.NoError(t, answerPC.AddICECandidate(c.ToJSON()))
-		}
-	})
-
-	answerPC.OnICECandidate(func(c *ICECandidate) {
-		if c != nil {
-			assert.NoError(t, offerPC.AddICECandidate(c.ToJSON()))
-		}
-	})
-
-	// Re-signal with ICE Restart, block until ICEConnectionStateConnected
+	// Re-signal with ICE Restart, block until ICEConnectionStateConnected.
+	// Not trickled since restart gathers before the peer knows the new ufrag.
 	connectedWaitGroup.Add(2)
 	offer, err := offerPC.CreateOffer(&OfferOptions{ICERestart: true})
 	assert.NoError(t, err)
 
+	offerGatheringComplete := GatheringCompletePromise(offerPC)
 	assert.NoError(t, offerPC.SetLocalDescription(offer))
-	assert.NoError(t, answerPC.SetRemoteDescription(offer))
+	<-offerGatheringComplete
+	assert.NoError(t, answerPC.SetRemoteDescription(*offerPC.LocalDescription()))
+
+	currentSDP := answerPC.CurrentRemoteDescription().SDP
+	parsed, err := offer.Unmarshal()
+	require.NoError(t, err)
+	ufrag, ok := parsed.MediaDescriptions[0].Attribute("ice-ufrag")
+	require.True(t, ok)
+	candidateStr := "candidate:1 1 udp 1 1.2.3.4 1234 typ host"
+	index := uint16(0)
+	for _, candidate := range []ICECandidateInit{
+		{Candidate: candidateStr, UsernameFragment: &ufrag},
+		{Candidate: candidateStr + " ufrag " + ufrag},
+		{Candidate: candidateStr},
+		{},
+	} {
+		candidate.SDPMLineIndex = &index
+		assert.NoError(t, answerPC.AddICECandidate(candidate))
+		assert.Equal(t, currentSDP, answerPC.CurrentRemoteDescription().SDP)
+	}
+	assert.Contains(t, answerPC.PendingRemoteDescription().SDP, candidateStr)
+	assert.Contains(t, answerPC.PendingRemoteDescription().SDP, "a=end-of-candidates")
 
 	answer, err := answerPC.CreateAnswer(nil)
 	assert.NoError(t, err)
 
+	answerGatheringComplete := GatheringCompletePromise(answerPC)
 	assert.NoError(t, answerPC.SetLocalDescription(answer))
-	assert.NoError(t, offerPC.SetRemoteDescription(answer))
+	<-answerGatheringComplete
+	assert.NoError(t, offerPC.SetRemoteDescription(*answerPC.LocalDescription()))
 
 	// Block until we have connected again
 	connectedWaitGroup.Wait()
@@ -1416,6 +1428,10 @@ func TestEmptyCandidate(t *testing.T) {
 			"1234567",
 			nil, nil, nil,
 		}, true},
+		{ICECandidateInit{
+			Candidate:     "candidate:1 1 udp 1 2001:db8::1%eth0\r\na=x-injected:yes 1234 typ host",
+			SDPMLineIndex: new(uint16),
+		}, true},
 	}
 
 	for i, testCase := range testCases {
@@ -1426,7 +1442,9 @@ func TestEmptyCandidate(t *testing.T) {
 		assert.NoErrorf(t, err, "Case %d failed", i)
 
 		if testCase.expectError {
+			originalSDP := peerConn.RemoteDescription().SDP
 			assert.Error(t, peerConn.AddICECandidate(testCase.ICECandidate))
+			assert.Equal(t, originalSDP, peerConn.RemoteDescription().SDP)
 		} else {
 			assert.NoError(t, peerConn.AddICECandidate(testCase.ICECandidate))
 		}
@@ -2032,6 +2050,9 @@ func TestPeerConnectionDeadlock(t *testing.T) {
 // Assert that by default NULL Ciphers aren't enabled. Even if
 // the remote Peer Requests a NULL Cipher we should fail.
 func TestPeerConnectionNoNULLCipherDefault(t *testing.T) {
+	defer test.TimeOut(10 * time.Second).Stop()
+	defer test.CheckRoutines(t)()
+
 	settingEngine := SettingEngine{}
 	settingEngine.SetSRTPProtectionProfiles(dtls.SRTP_NULL_HMAC_SHA1_80, dtls.SRTP_NULL_HMAC_SHA1_32)
 	offerPC, err := NewAPI(WithSettingEngine(settingEngine)).NewPeerConnection(Configuration{})
@@ -2039,20 +2060,19 @@ func TestPeerConnectionNoNULLCipherDefault(t *testing.T) {
 
 	answerPC, err := NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
+	defer closePairNow(t, offerPC, answerPC)
 
-	assert.NoError(t, signalPair(offerPC, answerPC))
-
-	peerConnectionClosed := make(chan struct{})
-	var closeOnce sync.Once
-
-	answerPC.OnConnectionStateChange(func(s PeerConnectionState) {
-		if s == PeerConnectionStateClosed {
-			closeOnce.Do(func() { close(peerConnectionClosed) })
+	dtlsFailed, dtlsFailedCancel := context.WithCancel(context.Background())
+	defer dtlsFailedCancel()
+	answerPC.SCTP().Transport().OnStateChange(func(s DTLSTransportState) {
+		if s == DTLSTransportStateFailed {
+			dtlsFailedCancel()
 		}
 	})
 
-	<-peerConnectionClosed
-	closePairNow(t, offerPC, answerPC)
+	assert.NoError(t, signalPair(offerPC, answerPC))
+	<-dtlsFailed.Done()
+	assert.Equal(t, DTLSTransportStateFailed, answerPC.SCTP().Transport().State())
 }
 
 func TestICETricklingSupported(t *testing.T) {
@@ -2314,42 +2334,7 @@ func Test_WriteRTCP_Disconnected(t *testing.T) {
 	assert.NoError(t, peerConnection.Close())
 }
 
-func Test_IPv6(t *testing.T) { //nolint: cyclop
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		t.Skip()
-	}
-
-	IPv6Supported := false
-	for _, iface := range interfaces {
-		addrs, netErr := iface.Addrs()
-		if netErr != nil {
-			continue
-		}
-
-		// Loop over the addresses for the interface.
-		for _, addr := range addrs {
-			var ip net.IP
-
-			switch v := addr.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-
-			if ip == nil || ip.To4() != nil || ip.IsLinkLocalUnicast() || ip.IsLoopback() {
-				continue
-			}
-
-			IPv6Supported = true
-		}
-	}
-
-	if !IPv6Supported {
-		t.Skip()
-	}
-
+func Test_IPv6(t *testing.T) {
 	lim := test.TimeOut(time.Second * 5)
 	defer lim.Stop()
 
@@ -2358,9 +2343,22 @@ func Test_IPv6(t *testing.T) { //nolint: cyclop
 
 	settingEngine := SettingEngine{}
 	settingEngine.SetNetworkTypes([]NetworkType{NetworkTypeUDP6})
+	settingEngine.SetIncludeLoopbackCandidate(true)
 
-	offerPC, answerPC, err := NewAPI(WithSettingEngine(settingEngine)).newPair(Configuration{})
-	assert.NoError(t, err)
+	var peers [2]*PeerConnection
+	for i := range peers {
+		conn, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback is unavailable: %v", err)
+		}
+		mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: conn})
+		defer func() { require.NoError(t, mux.Close()) }()
+		settingEngine.SetICEUDPMux(mux)
+		peers[i], err = NewAPI(WithSettingEngine(settingEngine)).NewPeerConnection(Configuration{})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, peers[i].Close()) }()
+	}
+	offerPC, answerPC := peers[0], peers[1]
 
 	peerConnectionConnected := untilConnectionState(PeerConnectionStateConnected, offerPC, answerPC)
 	assert.NoError(t, signalPair(offerPC, answerPC))
@@ -2385,8 +2383,6 @@ func Test_IPv6(t *testing.T) { //nolint: cyclop
 		assert.NoError(t, err)
 		assert.Equal(t, iceCandidate.NetworkType(), ice.NetworkTypeUDP6)
 	}
-
-	closePairNow(t, offerPC, answerPC)
 }
 
 type testICELogger struct {
@@ -3421,11 +3417,8 @@ func TestCryptexRequiredDoesNotFailForDataOnlyOffer(t *testing.T) {
 }
 
 func TestCryptexRequiredDataOnlyOfferAcceptsNonCryptexAnswer(t *testing.T) {
-	// Equivalent of libwebrtc's CryptexRequiredDatachannelOnly test: a Require-policy offerer with
-	// only a data channel (no RTP media) must still accept an answer that omits Cryptex entirely,
-	// since Require only applies to negotiated RTP m-lines and there are none. There must be no
-	// speculative Cryptex mode selection just because the offer/answer exchange had no active RTP
-	// media -- a data-only exchange should behave the same as if Cryptex were plainly disabled.
+	// A data-only answer can omit Cryptex. The transport keeps its required
+	// mode for RTP streams that may be negotiated later.
 
 	pcOffer, err := NewPeerConnection(Configuration{RTPHeaderEncryptionPolicy: RTPHeaderEncryptionPolicyRequire})
 	require.NoError(t, err)
@@ -3468,8 +3461,8 @@ func TestCryptexRequiredDataOnlyOfferAcceptsNonCryptexAnswer(t *testing.T) {
 
 	waitForDTLSConnected(t, pcOffer)
 	waitForDTLSConnected(t, pcAnswer)
-	assert.Equal(t, srtp.CryptexModeDisabled, pcOffer.dtlsTransport.getLocalCryptexMode())
-	assert.Equal(t, srtp.CryptexModeDisabled, pcOffer.dtlsTransport.getRemoteCryptexMode())
+	assert.Equal(t, srtp.CryptexModeRequired, pcOffer.dtlsTransport.getLocalCryptexMode())
+	assert.Equal(t, srtp.CryptexModeRequired, pcOffer.dtlsTransport.getRemoteCryptexMode())
 }
 
 func TestCryptexIsStillOfferedDuringRenegotiationIfNotNegotiatedInitially(t *testing.T) {
@@ -3685,7 +3678,7 @@ func TestCryptexRejectedAnswerPreservesSignalingState(t *testing.T) {
 	require.False(t, hasCryptexForSession(t, answer.SDP))
 
 	require.Equal(t, SignalingStateHaveLocalOffer, pcOffer.SignalingState())
-	pendingBefore := pcOffer.PendingLocalDescription()
+	pendingBefore := pcOffer.pendingLocalDescription
 	require.NotNil(t, pendingBefore)
 
 	err = pcOffer.SetRemoteDescription(answer)
@@ -3695,8 +3688,7 @@ func TestCryptexRejectedAnswerPreservesSignalingState(t *testing.T) {
 	assert.Equal(t, SignalingStateHaveLocalOffer, pcOffer.SignalingState())
 	assert.Nil(t, pcOffer.CurrentRemoteDescription())
 	assert.Nil(t, pcOffer.PendingRemoteDescription())
-	require.NotNil(t, pcOffer.PendingLocalDescription())
-	assert.Equal(t, pendingBefore.SDP, pcOffer.PendingLocalDescription().SDP)
+	assert.Equal(t, pendingBefore, pcOffer.pendingLocalDescription)
 
 	// A corrected answer (with Cryptex added) must still be accepted, proving the connection did
 	// not get stuck in an unrecoverable signaling state.
@@ -4163,7 +4155,8 @@ func TestCryptexPreservedWhenLateStageRejectsRenegotiationOffer(t *testing.T) {
 	parsed := &sdp.SessionDescription{}
 	require.NoError(t, parsed.Unmarshal([]byte(offer.SDP)))
 	parsed.Attributes = slices.DeleteFunc(parsed.Attributes, func(a sdp.Attribute) bool {
-		return a.Key == sdp.AttrKeyCryptex
+		// Keep ICE transport selection valid after removing the bundled MID.
+		return a.Key == sdp.AttrKeyCryptex || a.Key == sdp.AttrKeyGroup
 	})
 	for _, md := range parsed.MediaDescriptions {
 		if md.MediaName.Media == mediaSectionApplication {
@@ -4370,4 +4363,69 @@ func testDataChannelThenMedia(t *testing.T, answererSends bool) {
 
 	assert.NoError(t, dc.SendText("after"))
 	waitForMessage(t, messages, "after")
+}
+
+func newPairWithRejectedVideo(
+	t *testing.T,
+	direction RTPTransceiverDirection,
+) (*PeerConnection, *PeerConnection) {
+	t.Helper()
+
+	offerer, answerer, err := newPair()
+	require.NoError(t, err)
+	t.Cleanup(func() { closePairNow(t, offerer, answerer) })
+
+	_, err = offerer.AddTransceiverFromKind(RTPCodecTypeVideo,
+		RTPTransceiverInit{Direction: direction})
+	require.NoError(t, err)
+	_, err = offerer.CreateDataChannel("keepalive", nil)
+	require.NoError(t, err)
+
+	offer, err := offerer.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, offerer.SetLocalDescription(offer))
+	require.NoError(t, answerer.SetRemoteDescription(offer))
+	answer, err := answerer.CreateAnswer(nil)
+	require.NoError(t, err)
+
+	rejected := answer.parsed.MediaDescriptions[0]
+	require.Contains(t, rejected.MediaName.Formats, "96")
+	rejected.MediaName.Port.Value = 0
+	for index := range answer.parsed.Attributes {
+		if answer.parsed.Attributes[index].Key == sdp.AttrKeyGroup {
+			answer.parsed.Attributes[index].Value = "BUNDLE 1"
+		}
+	}
+	raw, err := answer.parsed.Marshal()
+	require.NoError(t, err)
+	answer.SDP = string(raw)
+	answerer.lastAnswer = answer.SDP
+	require.NoError(t, answerer.SetLocalDescription(answer))
+	require.NoError(t, offerer.SetRemoteDescription(answer))
+
+	return offerer, answerer
+}
+
+func TestReofferWithRejectedDynamicCodec(t *testing.T) {
+	for _, role := range []SDPType{SDPTypeOffer, SDPTypeAnswer} {
+		t.Run(role.String(), func(t *testing.T) {
+			pc, remote := newPairWithRejectedVideo(t, RTPTransceiverDirectionRecvonly)
+			if role == SDPTypeAnswer {
+				pc, remote = remote, pc
+			}
+
+			offer, err := pc.CreateOffer(nil)
+			require.NoError(t, err)
+			require.Zero(t, offer.parsed.MediaDescriptions[0].MediaName.Port.Value)
+			require.Equal(t, "0", getMidValue(offer.parsed.MediaDescriptions[0]))
+			require.NoError(t, pc.SetLocalDescription(offer))
+			require.NoError(t, remote.SetRemoteDescription(offer),
+				"a rejected dynamic payload must not require missing codec metadata")
+			answer, err := remote.CreateAnswer(nil)
+			require.NoError(t, err)
+			require.NoError(t, remote.SetLocalDescription(answer))
+			require.NoError(t, pc.SetRemoteDescription(answer))
+			require.Zero(t, answer.parsed.MediaDescriptions[0].MediaName.Port.Value)
+		})
+	}
 }

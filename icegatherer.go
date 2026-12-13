@@ -7,14 +7,14 @@ package webrtc
 
 import (
 	"fmt"
-	"strings"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/pion/ice/v4"
+	"github.com/pion/ice/v5"
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 )
 
 // ICEGatherer gathers local host, server reflexive and relay
@@ -29,7 +29,8 @@ type ICEGatherer struct {
 	validatedServers []*stun.URI
 	gatherPolicy     ICETransportPolicy
 
-	agent *ice.Agent
+	agent           *ice.Agent
+	localParameters ICEParameters
 
 	onLocalCandidateHandler atomic.Value // func(candidate *ICECandidate)
 	onStateChangeHandler    atomic.Value // func(state ICEGathererState)
@@ -143,11 +144,6 @@ func (g *ICEGatherer) updateServers(servers []ICEServer, policy ICETransportPoli
 	g.validatedServers = validatedServers
 	g.gatherPolicy = policy
 
-	if g.agent != nil && (g.State() != ICEGathererStateGathering ||
-		g.iceCandidatePoolSize == 0) {
-		return g.agent.UpdateOptions(ice.WithUrls(validatedServers))
-	}
-
 	return nil
 }
 
@@ -167,48 +163,48 @@ func (g *ICEGatherer) createAgent() error {
 		return nil
 	}
 
-	options, err := g.buildAgentOptions()
-	if err != nil {
-		return err
+	options := g.buildAgentOptions()
+	var err error
+
+	// ICE v5 initializes credentials on Gather, but SDP needs them before gathering.
+	parameters := ICEParameters{
+		UsernameFragment: g.api.settingEngine.candidates.UsernameFragment,
+		Password:         g.api.settingEngine.candidates.Password,
+	}
+	if parameters.UsernameFragment == "" {
+		parameters.UsernameFragment, err = ice.GenerateUFrag()
+		if err != nil {
+			return err
+		}
+	}
+	if parameters.Password == "" {
+		parameters.Password, err = ice.GeneratePwd()
+		if err != nil {
+			return err
+		}
 	}
 
-	agent, err := ice.NewAgentWithOptions(options...)
+	agent, err := ice.NewAgent(options...)
 	if err != nil {
 		return err
 	}
 
 	g.agent = agent
+	g.localParameters = parameters
 
 	return nil
 }
 
-func (g *ICEGatherer) buildAgentOptions() ([]ice.AgentOption, error) {
-	candidateTypes := g.resolveCandidateTypes()
-	nat1To1CandiTyp := g.resolveNAT1To1CandidateType()
-	mDNSMode := g.sanitizedMDNSMode()
-
-	options := g.baseAgentOptions(mDNSMode)
-	if len(candidateTypes) > 0 {
-		options = append(options, ice.WithCandidateTypes(candidateTypes))
+func (g *ICEGatherer) buildAgentOptions() []ice.AgentOption {
+	options := g.baseAgentOptions(g.sanitizedMDNSMode())
+	if rules := g.api.settingEngine.candidates.addressRewriteRules; len(rules) > 0 {
+		options = append(options, ice.WithAddressRewriteRules(rules...))
 	}
-
-	options = append(options, g.credentialOptions()...)
-
-	rewriteOptions, err := g.addressRewriteOptions(nat1To1CandiTyp)
-	if err != nil {
-		return nil, err
-	}
-	options = append(options, rewriteOptions...)
 	options = append(options, g.timeoutOptions()...)
 	options = append(options, g.miscOptions()...)
 	options = append(options, g.renominationOptions()...)
 
-	requestedNetworkTypes := g.api.settingEngine.candidates.ICENetworkTypes
-	if len(requestedNetworkTypes) == 0 {
-		requestedNetworkTypes = supportedNetworkTypes()
-	}
-
-	return append(options, ice.WithNetworkTypes(toICENetworkTypes(requestedNetworkTypes))), nil
+	return options
 }
 
 func (g *ICEGatherer) resolveCandidateTypes() []ice.CandidateType {
@@ -227,17 +223,6 @@ func (g *ICEGatherer) resolveCandidateTypes() []ice.CandidateType {
 	return nil
 }
 
-func (g *ICEGatherer) resolveNAT1To1CandidateType() ice.CandidateType {
-	switch g.api.settingEngine.candidates.NAT1To1IPCandidateType {
-	case ICECandidateTypeHost:
-		return ice.CandidateTypeHost
-	case ICECandidateTypeSrflx:
-		return ice.CandidateTypeServerReflexive
-	default:
-		return ice.CandidateTypeUnspecified
-	}
-}
-
 func (g *ICEGatherer) sanitizedMDNSMode() ice.MulticastDNSMode {
 	mode := g.api.settingEngine.candidates.MulticastDNSMode
 	if mode == ice.MulticastDNSModeDisabled || mode == ice.MulticastDNSModeQueryAndGather {
@@ -250,56 +235,19 @@ func (g *ICEGatherer) sanitizedMDNSMode() ice.MulticastDNSMode {
 func (g *ICEGatherer) baseAgentOptions(mDNSMode ice.MulticastDNSMode) []ice.AgentOption {
 	return []ice.AgentOption{
 		ice.WithICELite(g.api.settingEngine.candidates.ICELite),
-		ice.WithUrls(g.validatedServers),
 		ice.WithPortRange(g.api.settingEngine.ephemeralUDP.PortMin, g.api.settingEngine.ephemeralUDP.PortMax),
 		ice.WithLoggerFactory(g.api.settingEngine.LoggerFactory),
 		ice.WithInterfaceFilter(g.api.settingEngine.candidates.InterfaceFilter),
-		ice.WithIPFilter(g.api.settingEngine.candidates.IPFilter),
+		ice.WithIPFilter(g.api.settingEngine.candidates.IPFilter.toICE()),
 		ice.WithRemoteIPFilter(g.api.settingEngine.candidates.RemoteIPFilter),
 		ice.WithNet(g.api.settingEngine.net),
 		ice.WithMulticastDNSMode(mDNSMode),
 		ice.WithTCPMux(g.api.settingEngine.iceTCPMux),
 		ice.WithUDPMux(g.api.settingEngine.iceUDPMux),
+		ice.WithUDPMuxSrflx(g.api.settingEngine.iceUDPMuxSrflx),
 		ice.WithProxyDialer(g.api.settingEngine.iceProxyDialer),
 		ice.WithBindingRequestHandler(g.api.settingEngine.iceBindingRequestHandler),
 	}
-}
-
-func (g *ICEGatherer) credentialOptions() []ice.AgentOption {
-	ufrag := g.api.settingEngine.candidates.UsernameFragment
-	pass := g.api.settingEngine.candidates.Password
-	if ufrag == "" && pass == "" {
-		return nil
-	}
-
-	return []ice.AgentOption{
-		ice.WithLocalCredentials(g.api.settingEngine.candidates.UsernameFragment, g.api.settingEngine.candidates.Password),
-	}
-}
-
-func (g *ICEGatherer) addressRewriteOptions(candidateType ice.CandidateType) ([]ice.AgentOption, error) {
-	rules := g.api.settingEngine.candidates.addressRewriteRules
-	nat1To1IPs := g.api.settingEngine.candidates.NAT1To1IPs
-	if len(rules) > 0 && len(nat1To1IPs) > 0 {
-		return nil, errAddressRewriteWithNAT1To1
-	}
-
-	if len(rules) > 0 {
-		return []ice.AgentOption{ice.WithAddressRewriteRules(rules...)}, nil
-	}
-
-	if len(nat1To1IPs) == 0 {
-		return nil, nil
-	}
-
-	return []ice.AgentOption{
-		ice.WithAddressRewriteRules(
-			legacyNAT1To1AddressRewriteRules(
-				nat1To1IPs,
-				candidateType,
-			)...,
-		),
-	}, nil
 }
 
 func (g *ICEGatherer) timeoutOptions() []ice.AgentOption {
@@ -344,7 +292,10 @@ func (g *ICEGatherer) miscOptions() []ice.AgentOption {
 		opts = append(opts, ice.WithIncludeLoopback())
 	}
 
-	if g.api.settingEngine.iceDisableActiveTCP {
+	// Active TCP creates host candidates outside Gather.
+	candidateTypes := g.resolveCandidateTypes()
+	excludesHost := len(candidateTypes) > 0 && !slices.Contains(candidateTypes, ice.CandidateTypeHost)
+	if g.api.settingEngine.iceDisableActiveTCP || excludesHost {
 		opts = append(opts, ice.WithDisableActiveTCP())
 	}
 
@@ -387,37 +338,12 @@ func (g *ICEGatherer) renominationOptions() []ice.AgentOption {
 	return opts
 }
 
-func legacyNAT1To1AddressRewriteRules(ips []string, candidateType ice.CandidateType) []ice.AddressRewriteRule {
-	catchAll := make([]string, 0, len(ips))
-	rules := make([]ice.AddressRewriteRule, 0, len(ips)+1)
-
-	for _, ip := range ips {
-		splits := strings.SplitN(ip, "/", 2)
-
-		if len(splits) == 2 {
-			rules = append(rules, ice.AddressRewriteRule{
-				External:        []string{splits[0]},
-				Local:           splits[1],
-				AsCandidateType: candidateType,
-			})
-			catchAll = append(catchAll, splits[0])
-		} else {
-			catchAll = append(catchAll, ip)
-		}
-	}
-
-	if len(catchAll) > 0 {
-		rules = append(rules, ice.AddressRewriteRule{
-			External:        catchAll,
-			AsCandidateType: candidateType,
-		})
-	}
-
-	return rules
+// Gather ICE candidates.
+func (g *ICEGatherer) Gather() error {
+	return g.gather(false)
 }
 
-// Gather ICE candidates.
-func (g *ICEGatherer) Gather() error { //nolint:cyclop
+func (g *ICEGatherer) gather(restart bool) error { //nolint:cyclop
 	if err := g.createAgent(); err != nil {
 		return err
 	}
@@ -482,7 +408,32 @@ func (g *ICEGatherer) Gather() error { //nolint:cyclop
 		return err
 	}
 
-	return agent.GatherCandidates()
+	parameters, err := g.GetLocalParameters()
+	if err != nil {
+		return err
+	}
+	if restart {
+		parameters.UsernameFragment = g.api.settingEngine.candidates.UsernameFragment
+		parameters.Password = g.api.settingEngine.candidates.Password
+	}
+
+	g.lock.RLock()
+	defer g.lock.RUnlock()
+
+	networkTypes := g.api.settingEngine.candidates.ICENetworkTypes
+	if len(networkTypes) == 0 {
+		networkTypes = supportedNetworkTypes()
+	}
+	options := []ice.GatherOption{
+		ice.WithURLs(g.validatedServers),
+		ice.WithNetworkTypes(toICENetworkTypes(networkTypes)),
+		ice.WithLocalCredentials(parameters.UsernameFragment, parameters.Password),
+	}
+	if candidateTypes := g.resolveCandidateTypes(); len(candidateTypes) > 0 {
+		options = append(options, ice.WithCandidateTypes(candidateTypes))
+	}
+
+	return agent.Gather(options...)
 }
 
 // set media stream identification tag and media description index for this gatherer.
@@ -548,6 +499,11 @@ func (g *ICEGatherer) close(shouldGracefullyClose bool) error {
 	defer g.lock.Unlock()
 
 	if g.agent == nil {
+		// Closing is terminal even if no agent was ever created, otherwise a
+		// later Gather/GetLocalParameters/AddRemoteCandidate would create an
+		// agent that nothing closes.
+		g.setState(ICEGathererStateClosed)
+
 		return nil
 	}
 	if shouldGracefullyClose {
@@ -588,6 +544,12 @@ func (g *ICEGatherer) GetLocalParameters() (ICEParameters, error) {
 	frag, pwd, err := agent.GetLocalUserCredentials()
 	if err != nil {
 		return ICEParameters{}, err
+	}
+	if frag == "" && pwd == "" {
+		g.lock.RLock()
+		defer g.lock.RUnlock()
+
+		return g.localParameters, nil
 	}
 
 	return ICEParameters{
@@ -655,7 +617,7 @@ func (g *ICEGatherer) getAgent() *ice.Agent {
 	return g.agent
 }
 
-func (g *ICEGatherer) collectStats(collector *statsReportCollector) {
+func (g *ICEGatherer) collectStats(collector *statsReportCollector, transportStatsID string) {
 	agent := g.getAgent()
 	if agent == nil {
 		return
@@ -673,6 +635,7 @@ func (g *ICEGatherer) collectStats(collector *statsReportCollector) {
 
 				continue
 			}
+			stats.TransportID = transportStatsID
 
 			collector.Collect(stats.ID, stats)
 		}
@@ -693,15 +656,15 @@ func (g *ICEGatherer) collectStats(collector *statsReportCollector) {
 			stats := ICECandidateStats{
 				Timestamp:     statsTimestampFrom(candidateStats.Timestamp),
 				ID:            candidateStats.ID,
+				TransportID:   transportStatsID,
 				Type:          StatsTypeLocalCandidate,
-				IP:            candidateStats.IP,
+				Address:       candidateStats.IP,
 				Port:          int32(candidateStats.Port), //nolint:gosec // G115, no overflow, port
 				Protocol:      networkType.Protocol(),
 				CandidateType: candidateType,
 				Priority:      int32(candidateStats.Priority), //nolint:gosec
 				URL:           candidateStats.URL,
 				RelayProtocol: candidateStats.RelayProtocol,
-				Deleted:       candidateStats.Deleted,
 			}
 			collector.Collect(stats.ID, stats)
 		}
@@ -721,8 +684,9 @@ func (g *ICEGatherer) collectStats(collector *statsReportCollector) {
 			stats := ICECandidateStats{
 				Timestamp:     statsTimestampFrom(candidateStats.Timestamp),
 				ID:            candidateStats.ID,
+				TransportID:   transportStatsID,
 				Type:          StatsTypeRemoteCandidate,
-				IP:            candidateStats.IP,
+				Address:       candidateStats.IP,
 				Port:          int32(candidateStats.Port), //nolint:gosec // G115, no overflow, port
 				Protocol:      networkType.Protocol(),
 				CandidateType: candidateType,

@@ -5,6 +5,8 @@ package webrtc
 
 import (
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,8 +14,9 @@ import (
 
 	"github.com/pion/sdp/v3"
 	"github.com/pion/transport/v5/test"
-	"github.com/pion/webrtc/v4/pkg/rtcerr"
+	"github.com/pion/webrtc/v5/pkg/rtcerr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // newPair creates two new peer connections (an offerer and an answerer)
@@ -107,7 +110,7 @@ func signalPairWithModification(
 	pcAnswer *PeerConnection,
 	modificationFunc func(string) string,
 ) error {
-	return signalPairWithOptions(pcOffer, pcAnswer, withModificationFunc(modificationFunc))
+	return signalPairWithOptions(pcOffer, pcAnswer, withModificationFunc(modificationFunc), withDisableInitialDataChannel(false))
 }
 
 func signalPair(pcOffer *PeerConnection, pcAnswer *PeerConnection) error {
@@ -413,6 +416,297 @@ func TestSetRemoteDescription(t *testing.T) {
 		}
 
 		assert.NoError(t, peerConn.Close())
+	}
+}
+
+func TestSetRemoteDescriptionMissingMediaSection(t *testing.T) {
+	t.Run("offer", func(t *testing.T) {
+		_, pc, offer := newSDPValidationOffer(t)
+		parsed, err := offer.Unmarshal()
+		require.NoError(t, err)
+		parsed.MediaDescriptions = parsed.MediaDescriptions[:1]
+		modified := marshalSDPWithBundle(t, offer, parsed)
+
+		require.NoError(t, pc.SetRemoteDescription(modified))
+		assert.Equal(t, SignalingStateHaveRemoteOffer, pc.SignalingState())
+		assert.Equal(t, modified.SDP, pc.RemoteDescription().SDP)
+	})
+
+	t.Run("answer", func(t *testing.T) {
+		pc, answer := newSDPValidationAnswer(t)
+		parsed, err := answer.Unmarshal()
+		require.NoError(t, err)
+		parsed.MediaDescriptions = parsed.MediaDescriptions[:1]
+		modified := marshalSDPWithBundle(t, answer, parsed)
+
+		assertRemoteDescriptionRejected(t, pc, modified, answer)
+	})
+}
+
+func TestSetRemoteDescriptionReorderedMediaSections(t *testing.T) {
+	t.Run("offer", func(t *testing.T) {
+		_, pc, offer := newSDPValidationOffer(t)
+		parsed, err := offer.Unmarshal()
+		require.NoError(t, err)
+		parsed.MediaDescriptions[0], parsed.MediaDescriptions[1] = parsed.MediaDescriptions[1], parsed.MediaDescriptions[0]
+		modified := marshalSDPWithBundle(t, offer, parsed)
+
+		require.NoError(t, pc.SetRemoteDescription(modified))
+		assert.Equal(t, SignalingStateHaveRemoteOffer, pc.SignalingState())
+		assert.Equal(t, modified.SDP, pc.RemoteDescription().SDP)
+	})
+
+	t.Run("answer", func(t *testing.T) {
+		pc, answer := newSDPValidationAnswer(t)
+		parsed, err := answer.Unmarshal()
+		require.NoError(t, err)
+		parsed.MediaDescriptions[0], parsed.MediaDescriptions[1] = parsed.MediaDescriptions[1], parsed.MediaDescriptions[0]
+		modified := marshalSDPWithBundle(t, answer, parsed)
+
+		assertRemoteDescriptionRejected(t, pc, modified, answer)
+	})
+}
+
+func TestSetRemoteDescriptionChangedMID(t *testing.T) {
+	t.Run("offer", func(t *testing.T) {
+		_, pc, offer := newSDPValidationOffer(t)
+		parsed, err := offer.Unmarshal()
+		require.NoError(t, err)
+		for i := range parsed.MediaDescriptions[1].Attributes {
+			if parsed.MediaDescriptions[1].Attributes[i].Key == sdp.AttrKeyMID {
+				parsed.MediaDescriptions[1].Attributes[i].Value = "new-mid"
+			}
+		}
+		modified := marshalSDPWithBundle(t, offer, parsed)
+
+		require.NoError(t, pc.SetRemoteDescription(modified))
+		assert.Equal(t, SignalingStateHaveRemoteOffer, pc.SignalingState())
+		assert.Equal(t, modified.SDP, pc.RemoteDescription().SDP)
+	})
+
+	t.Run("answer", func(t *testing.T) {
+		pc, answer := newSDPValidationAnswer(t)
+		parsed, err := answer.Unmarshal()
+		require.NoError(t, err)
+		for i := range parsed.MediaDescriptions[1].Attributes {
+			if parsed.MediaDescriptions[1].Attributes[i].Key == sdp.AttrKeyMID {
+				parsed.MediaDescriptions[1].Attributes[i].Value = "new-mid"
+			}
+		}
+		modified := marshalSDPWithBundle(t, answer, parsed)
+
+		assertRemoteDescriptionRejected(t, pc, modified, answer)
+	})
+}
+
+func TestSetRemoteDescriptionDuplicateMID(t *testing.T) {
+	t.Run("offer", func(t *testing.T) {
+		_, pc, offer := newSDPValidationOffer(t)
+		parsed, err := offer.Unmarshal()
+		require.NoError(t, err)
+		mid, _ := parsed.MediaDescriptions[0].Attribute(sdp.AttrKeyMID)
+		for i := range parsed.MediaDescriptions[1].Attributes {
+			if parsed.MediaDescriptions[1].Attributes[i].Key == sdp.AttrKeyMID {
+				parsed.MediaDescriptions[1].Attributes[i].Value = mid
+			}
+		}
+		modified := marshalSDPWithBundle(t, offer, parsed)
+
+		assertRemoteDescriptionRejected(t, pc, modified, offer)
+	})
+
+	t.Run("answer", func(t *testing.T) {
+		pc, answer := newSDPValidationAnswer(t)
+		parsed, err := answer.Unmarshal()
+		require.NoError(t, err)
+		mid, _ := parsed.MediaDescriptions[0].Attribute(sdp.AttrKeyMID)
+		for i := range parsed.MediaDescriptions[1].Attributes {
+			if parsed.MediaDescriptions[1].Attributes[i].Key == sdp.AttrKeyMID {
+				parsed.MediaDescriptions[1].Attributes[i].Value = mid
+			}
+		}
+		modified := marshalSDPWithBundle(t, answer, parsed)
+
+		assertRemoteDescriptionRejected(t, pc, modified, answer)
+	})
+}
+
+func TestSetRemoteDescriptionRejectedVideo(t *testing.T) {
+	t.Run("offer", func(t *testing.T) {
+		_, pc, offer := newSDPValidationOffer(t)
+		parsed, err := offer.Unmarshal()
+		require.NoError(t, err)
+		parsed.MediaDescriptions[1].MediaName.Port.Value = 0
+		modified := marshalSDPWithBundle(t, offer, parsed)
+
+		require.NoError(t, pc.SetRemoteDescription(modified))
+		assert.Equal(t, SignalingStateHaveRemoteOffer, pc.SignalingState())
+		assert.Equal(t, modified.SDP, pc.RemoteDescription().SDP)
+	})
+
+	t.Run("answer", func(t *testing.T) {
+		pc, answer := newSDPValidationAnswer(t)
+		parsed, err := answer.Unmarshal()
+		require.NoError(t, err)
+		parsed.MediaDescriptions[1].MediaName.Port.Value = 0
+		modified := marshalSDPWithBundle(t, answer, parsed)
+
+		require.NoError(t, pc.SetRemoteDescription(modified))
+		assert.Equal(t, SignalingStateStable, pc.SignalingState())
+		assert.Equal(t, modified.SDP, pc.RemoteDescription().SDP)
+	})
+}
+
+func TestSetRemoteDescriptionMissingICEUfrag(t *testing.T) {
+	t.Run("offer", func(t *testing.T) {
+		_, pc, offer := newSDPValidationOffer(t)
+		parsed, err := offer.Unmarshal()
+		require.NoError(t, err)
+		removeSDPValidationAttribute(parsed, "ice-ufrag")
+		modified := marshalSDPWithBundle(t, offer, parsed)
+
+		assertRemoteDescriptionRejected(t, pc, modified, offer)
+	})
+
+	t.Run("answer", func(t *testing.T) {
+		pc, answer := newSDPValidationAnswer(t)
+		parsed, err := answer.Unmarshal()
+		require.NoError(t, err)
+		removeSDPValidationAttribute(parsed, "ice-ufrag")
+		modified := marshalSDPWithBundle(t, answer, parsed)
+
+		assertRemoteDescriptionRejected(t, pc, modified, answer)
+	})
+}
+
+func TestSetRemoteDescriptionMissingICEPassword(t *testing.T) {
+	t.Run("offer", func(t *testing.T) {
+		_, pc, offer := newSDPValidationOffer(t)
+		parsed, err := offer.Unmarshal()
+		require.NoError(t, err)
+		removeSDPValidationAttribute(parsed, "ice-pwd")
+		modified := marshalSDPWithBundle(t, offer, parsed)
+
+		assertRemoteDescriptionRejected(t, pc, modified, offer)
+	})
+
+	t.Run("answer", func(t *testing.T) {
+		pc, answer := newSDPValidationAnswer(t)
+		parsed, err := answer.Unmarshal()
+		require.NoError(t, err)
+		removeSDPValidationAttribute(parsed, "ice-pwd")
+		modified := marshalSDPWithBundle(t, answer, parsed)
+
+		assertRemoteDescriptionRejected(t, pc, modified, answer)
+	})
+}
+
+func TestSetRemoteDescriptionMissingFingerprint(t *testing.T) {
+	t.Run("offer", func(t *testing.T) {
+		_, pc, offer := newSDPValidationOffer(t)
+		parsed, err := offer.Unmarshal()
+		require.NoError(t, err)
+		removeSDPValidationAttribute(parsed, "fingerprint")
+		modified := marshalSDPWithBundle(t, offer, parsed)
+
+		assertRemoteDescriptionRejected(t, pc, modified, offer)
+	})
+
+	t.Run("answer", func(t *testing.T) {
+		pc, answer := newSDPValidationAnswer(t)
+		parsed, err := answer.Unmarshal()
+		require.NoError(t, err)
+		removeSDPValidationAttribute(parsed, "fingerprint")
+		modified := marshalSDPWithBundle(t, answer, parsed)
+
+		assertRemoteDescriptionRejected(t, pc, modified, answer)
+	})
+}
+
+func TestSetRemoteDescriptionAnswerIncompatibleDirection(t *testing.T) {
+	pc, answer := newSDPValidationAnswer(t)
+	invalid := answer
+	invalid.SDP = strings.NewReplacer("a=sendrecv\r\n", "a=recvonly\r\n", "a=sendonly\r\n", "a=recvonly\r\n", "a=inactive\r\n", "a=recvonly\r\n").Replace(answer.SDP)
+
+	if runtime.GOOS == "js" {
+		require.NoError(t, pc.SetRemoteDescription(invalid))
+		assert.Equal(t, SignalingStateStable, pc.SignalingState())
+		assert.Equal(t, invalid.SDP, pc.RemoteDescription().SDP)
+	} else {
+		assertRemoteDescriptionRejected(t, pc, invalid, answer)
+	}
+}
+
+func newSDPValidationOffer(t *testing.T) (*PeerConnection, *PeerConnection, SessionDescription) {
+	t.Helper()
+	offerer, answerer, err := newPair()
+	require.NoError(t, err)
+	t.Cleanup(func() { closePairNow(t, offerer, answerer) })
+
+	for _, kind := range []RTPCodecType{RTPCodecTypeAudio, RTPCodecTypeVideo} {
+		_, err = offerer.AddTransceiverFromKind(kind, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
+		require.NoError(t, err)
+	}
+	offer, err := offerer.CreateOffer(nil)
+	require.NoError(t, err)
+	gatheringComplete := GatheringCompletePromise(offerer)
+	require.NoError(t, offerer.SetLocalDescription(offer))
+	<-gatheringComplete
+
+	return offerer, answerer, offer
+}
+
+func newSDPValidationAnswer(t *testing.T) (*PeerConnection, SessionDescription) {
+	t.Helper()
+	offerer, answerer, offer := newSDPValidationOffer(t)
+	require.NoError(t, answerer.SetRemoteDescription(offer))
+	answer, err := answerer.CreateAnswer(nil)
+	require.NoError(t, err)
+
+	return offerer, answer
+}
+
+func marshalSDPWithBundle(t *testing.T, original SessionDescription, parsed *sdp.SessionDescription) SessionDescription {
+	t.Helper()
+	group := []string{"BUNDLE"}
+	for _, media := range parsed.MediaDescriptions {
+		mid, _ := media.Attribute(sdp.AttrKeyMID)
+		group = append(group, mid)
+	}
+	for i := range parsed.Attributes {
+		if parsed.Attributes[i].Key == "group" {
+			parsed.Attributes[i].Value = strings.Join(group, " ")
+		}
+	}
+	raw, err := parsed.Marshal()
+	require.NoError(t, err)
+
+	return SessionDescription{Type: original.Type, SDP: string(raw)}
+}
+
+func assertRemoteDescriptionRejected(t *testing.T, pc *PeerConnection, invalid, valid SessionDescription) {
+	t.Helper()
+	stateBefore := pc.SignalingState()
+	localBefore := pc.LocalDescription()
+	pendingLocalBefore := pc.PendingLocalDescription()
+
+	require.Error(t, pc.SetRemoteDescription(invalid))
+	assert.Equal(t, stateBefore, pc.SignalingState())
+	assert.Nil(t, pc.RemoteDescription())
+	assert.Nil(t, pc.PendingRemoteDescription())
+	assert.Nil(t, pc.CurrentRemoteDescription())
+	assert.Equal(t, localBefore, pc.LocalDescription())
+	assert.Equal(t, pendingLocalBefore, pc.PendingLocalDescription())
+	require.NoError(t, pc.SetRemoteDescription(valid), "a corrected description must succeed")
+}
+
+func removeSDPValidationAttribute(desc *sdp.SessionDescription, key string) {
+	filter := func(attributes []sdp.Attribute) []sdp.Attribute {
+		return slices.DeleteFunc(attributes, func(attribute sdp.Attribute) bool { return attribute.Key == key })
+	}
+	desc.Attributes = filter(desc.Attributes)
+	for _, media := range desc.MediaDescriptions {
+		media.Attributes = filter(media.Attributes)
 	}
 }
 
@@ -888,44 +1182,6 @@ func TestTransportChain(t *testing.T) {
 	closePairNow(t, offer, answer)
 }
 
-// Assert that the PeerConnection closes via DTLS (and not ICE).
-func TestDTLSClose(t *testing.T) {
-	lim := test.TimeOut(time.Second * 10)
-	defer lim.Stop()
-
-	report := test.CheckRoutines(t)
-	defer report()
-
-	pcOffer, pcAnswer, err := newPair()
-	assert.NoError(t, err)
-
-	_, err = pcOffer.AddTransceiverFromKind(RTPCodecTypeVideo)
-	assert.NoError(t, err)
-
-	peerConnectionsConnected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
-
-	offer, err := pcOffer.CreateOffer(nil)
-	assert.NoError(t, err)
-
-	offerGatheringComplete := GatheringCompletePromise(pcOffer)
-	assert.NoError(t, pcOffer.SetLocalDescription(offer))
-	<-offerGatheringComplete
-
-	assert.NoError(t, pcAnswer.SetRemoteDescription(*pcOffer.LocalDescription()))
-
-	answer, err := pcAnswer.CreateAnswer(nil)
-	assert.NoError(t, err)
-
-	answerGatheringComplete := GatheringCompletePromise(pcAnswer)
-	assert.NoError(t, pcAnswer.SetLocalDescription(answer))
-	<-answerGatheringComplete
-
-	assert.NoError(t, pcOffer.SetRemoteDescription(*pcAnswer.LocalDescription()))
-
-	<-peerConnectionsConnected
-	assert.NoError(t, pcOffer.Close())
-}
-
 func TestPeerConnection_SessionID(t *testing.T) {
 	defer test.TimeOut(time.Second * 10).Stop()
 	defer test.CheckRoutines(t)()
@@ -983,5 +1239,49 @@ func TestICETrickleCapabilityString(t *testing.T) {
 
 	for _, tt := range tests {
 		assert.Equal(t, tt.expected, tt.value.String())
+	}
+}
+
+func TestPeerConnection_AddICECandidateUpdatesRemoteDescription(t *testing.T) {
+	for _, target := range []string{"mid", "index", "all"} {
+		t.Run(target, func(t *testing.T) {
+			pc, err := NewPeerConnection(Configuration{})
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, pc.Close()) }()
+
+			_, err = pc.AddTransceiverFromKind(RTPCodecTypeAudio)
+			require.NoError(t, err)
+			_, err = pc.CreateDataChannel("test-channel", nil)
+			require.NoError(t, err)
+			offer, err := pc.CreateOffer(nil)
+			require.NoError(t, err)
+			require.NoError(t, pc.SetRemoteDescription(offer))
+
+			candidateStr := "candidate:1 1 udp 1 1.2.3.4 1234 typ relay raddr 0.0.0.0 rport 0"
+			index := uint16(0)
+			candidate := ICECandidateInit{Candidate: candidateStr, SDPMLineIndex: &index}
+			if target == "mid" {
+				mid := "0"
+				candidate.SDPMid = &mid
+				index = 1
+			}
+			snapshot := pc.RemoteDescription()
+			originalSDP := snapshot.SDP
+			assert.NoError(t, pc.AddICECandidate(candidate))
+			assert.Equal(t, originalSDP, snapshot.SDP)
+
+			remoteSDP := pc.RemoteDescription().SDP
+			assert.Contains(t, remoteSDP, candidateStr)
+			assert.Less(t, strings.Index(remoteSDP, candidateStr), strings.Index(remoteSDP, "m=application"))
+
+			candidate.Candidate = ""
+			if target == "all" {
+				candidate = ICECandidateInit{}
+			}
+			for range 2 {
+				require.NoError(t, pc.AddICECandidate(candidate))
+				assert.Equal(t, remoteSDP, pc.RemoteDescription().SDP)
+			}
+		})
 	}
 }

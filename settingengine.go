@@ -13,12 +13,14 @@ import (
 	"net"
 	"time"
 
-	"github.com/pion/dtls/v3"
-	dtlsElliptic "github.com/pion/dtls/v3/pkg/crypto/elliptic"
-	"github.com/pion/dtls/v3/pkg/protocol/handshake"
-	"github.com/pion/ice/v4"
+	"github.com/pion/dtls/v4"
+	dtlsCipherSuite "github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
+	dtlsElliptic "github.com/pion/dtls/v4/pkg/crypto/elliptic"
+	"github.com/pion/dtls/v4/pkg/protocol"
+	"github.com/pion/dtls/v4/pkg/protocol/handshake"
+	"github.com/pion/ice/v5"
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5"
 	"github.com/pion/transport/v5/packetio"
 	"golang.org/x/net/proxy"
@@ -50,10 +52,8 @@ type SettingEngine struct {
 		ICELite                  bool
 		ICENetworkTypes          []NetworkType
 		InterfaceFilter          func(string) (keep bool)
-		IPFilter                 func(net.IP) (keep bool)
+		IPFilter                 IPFilter
 		RemoteIPFilter           func(net.IP) (keep bool)
-		NAT1To1IPs               []string
-		NAT1To1IPCandidateType   ICECandidateType
 		addressRewriteRules      []ice.AddressRewriteRule
 		MulticastDNSMode         ice.MulticastDNSMode
 		MulticastDNSHostName     string
@@ -67,7 +67,9 @@ type SettingEngine struct {
 		SRTCP *uint
 	}
 	dtls struct {
-		insecureSkipHelloVerify       bool
+		minVersion                    protocol.Version
+		maxVersion                    protocol.Version
+		insecureSkipHelloVerify       *bool
 		disableInsecureSkipVerify     bool
 		retransmissionInterval        time.Duration
 		ellipticCurves                []dtlsElliptic.Curve
@@ -77,11 +79,11 @@ type SettingEngine struct {
 		clientCAs                     *x509.CertPool
 		rootCAs                       *x509.CertPool
 		keyLogWriter                  io.Writer
-		cipherSuites                  []dtls.CipherSuiteID
-		customCipherSuites            func() []dtls.CipherSuite
+		cipherSuites                  []dtlsCipherSuite.ID
+		customCipherSuites            func() []dtlsCipherSuite.Suite
 		clientHelloMessageHook        func(handshake.MessageClientHello) handshake.Message
 		serverHelloMessageHook        func(handshake.MessageServerHello) handshake.Message
-		certificateRequestMessageHook func(handshake.MessageCertificateRequest) handshake.Message
+		certificateRequestMessageHook func(handshake.Message) handshake.Message
 		supportedProtocols            []string
 	}
 	sctp struct {
@@ -104,6 +106,7 @@ type SettingEngine struct {
 	LoggerFactory                             logging.LoggerFactory
 	iceTCPMux                                 ice.TCPMux
 	iceUDPMux                                 ice.UDPMux
+	iceUDPMuxSrflx                            ice.UniversalUDPMux
 	iceProxyDialer                            proxy.Dialer
 	iceDisableActiveTCP                       bool
 	iceUseCandidateCheckPriority              bool
@@ -113,8 +116,6 @@ type SettingEngine struct {
 	srtpProtectionProfiles                    []dtls.SRTPProtectionProfile
 	receiveMTU                                uint
 	iceMaxBindingRequests                     *uint16
-	fireOnTrackBeforeFirstRTP                 bool
-	disableCloseByDTLS                        bool
 	dataChannelBlockWrite                     bool
 	handleUndeclaredSSRCWithoutAnswer         bool
 	ignoreRidPauseForRecv                     bool
@@ -217,10 +218,11 @@ func (e *SettingEngine) DetachDataChannels() {
 	e.detach.DataChannels = true
 }
 
-// EnableDataChannelBlockWrite allows data channels to block on write,
-// it only works if DetachDataChannels is enabled.
-func (e *SettingEngine) EnableDataChannelBlockWrite(nonblockWrite bool) {
-	e.dataChannelBlockWrite = nonblockWrite
+// EnableDataChannelBlockWrite allows data channels to block on write.
+// Blocking writes may be interrupted with DataChannel.SetWriteDeadline
+// or the SetWriteDeadline method on a detached data channel.
+func (e *SettingEngine) EnableDataChannelBlockWrite(blockWrite bool) {
+	e.dataChannelBlockWrite = blockWrite
 }
 
 // SetSRTPProtectionProfiles allows the user to override the default SRTP Protection Profiles
@@ -311,11 +313,35 @@ func (e *SettingEngine) SetInterfaceFilter(filter func(string) (keep bool)) {
 	e.candidates.InterfaceFilter = filter
 }
 
-// SetIPFilter sets the filtering functions when gathering ICE candidates
-// This can be used to exclude certain ip from ICE. Which may be
-// useful if you know a certain ip will never succeed, or if you wish to reduce
-// the amount of information you wish to expose to the remote peer.
-func (e *SettingEngine) SetIPFilter(filter func(net.IP) (keep bool)) {
+// IPFilterInfo describes a local IP address being considered during ICE gathering.
+type IPFilterInfo struct {
+	IP net.IP
+	// CandidateType identifies how IP will be used: ICECandidateTypeHost for a
+	// host candidate, ICECandidateTypeSrflx for a STUN client bind address, or
+	// ICECandidateTypeRelay for a TURN client bind address.
+	CandidateType ICECandidateType
+}
+
+// IPFilter decides whether a local IP address may be used for a candidate type.
+type IPFilter func(IPFilterInfo) (keep bool)
+
+func (filter IPFilter) toICE() func(ice.IPFilterInfo) bool {
+	if filter == nil {
+		return nil
+	}
+
+	return func(info ice.IPFilterInfo) bool {
+		candidateType, _ := convertTypeFromICE(info.CandidateType)
+
+		return filter(IPFilterInfo{IP: info.IP, CandidateType: candidateType})
+	}
+}
+
+// SetIPFilter sets the filter for local IP addresses during ICE gathering.
+// Returning false prevents use of the IP for the specified candidate type.
+// The filter can exclude an IP from host candidates while allowing it for
+// STUN or TURN client binding. A nil filter allows all local IP addresses.
+func (e *SettingEngine) SetIPFilter(filter IPFilter) {
 	e.candidates.IPFilter = filter
 }
 
@@ -326,56 +352,14 @@ func (e *SettingEngine) SetRemoteIPFilter(filter func(net.IP) (keep bool)) {
 	e.candidates.RemoteIPFilter = filter
 }
 
-// SetNAT1To1IPs sets a list of external IP addresses of 1:1 (D)NAT
-// and a candidate type for which the external IP address is used.
-// This is useful when you host a server using Pion on an AWS EC2 instance
-// which has a private address, behind a 1:1 DNAT with a public IP (e.g.
-// Elastic IP). In this case, you can give the public IP address so that
-// Pion will use the public IP address in its candidate instead of the private
-// IP address. The second argument, candidateType, is used to tell Pion which
-// type of candidate should use the given public IP address.
-// Two types of candidates are supported:
-//
-// ICECandidateTypeHost:
-//
-//	The public IP address will be used for the host candidate in the SDP.
-//
-// ICECandidateTypeSrflx:
-//
-//	A server reflexive candidate with the given public IP address will be added to the SDP.
-//
-// Please note that if you choose ICECandidateTypeHost, then the private IP address
-// won't be advertised with the peer. Also, this option cannot be used along with mDNS.
-//
-// If you choose ICECandidateTypeSrflx, it simply adds a server reflexive candidate
-// with the public IP. The host candidate is still available along with mDNS
-// capabilities unaffected. Also, you cannot give STUN server URL at the same time.
-// It will result in an error otherwise.
-//
-// Deprecated: Use SetICEAddressRewriteRules instead. To mirror the legacy
-// behavior, supply ICEAddressRewriteRule with External set to ips, AsCandidateType
-// set to candidateType, and Mode set to ICEAddressRewriteReplace for host
-// candidates or ICEAddressRewriteAppend for server reflexive candidates.
-// Or leave Mode unspecified to use the default behavior;
-// replace for host candidates and append for server reflexive candidates.
-func (e *SettingEngine) SetNAT1To1IPs(ips []string, candidateType ICECandidateType) {
-	e.candidates.NAT1To1IPs = ips
-	e.candidates.NAT1To1IPCandidateType = candidateType
-}
-
 // SetICEAddressRewriteRules configures address rewrite rules for candidate publication.
 // These rules provide fine-grained control over which local addresses are replaced or
 // supplemented with external IPs.
-// This replaces the legacy NAT1To1 settings, which will be deprecated in the future.
 func (e *SettingEngine) SetICEAddressRewriteRules(rules ...ICEAddressRewriteRule) error {
 	if len(rules) == 0 {
 		e.candidates.addressRewriteRules = nil
 
 		return nil
-	}
-
-	if len(e.candidates.NAT1To1IPs) > 0 {
-		return errAddressRewriteWithNAT1To1
 	}
 
 	converted := make([]ice.AddressRewriteRule, 0, len(rules))
@@ -405,6 +389,8 @@ func (e *SettingEngine) SetIncludeLoopbackCandidate(include bool) {
 // DTLSRolePassive:
 //
 //	Act as DTLS Server, wait for ClientHello
+//
+// Offers that require the opposite local role are rejected.
 func (e *SettingEngine) SetAnsweringDTLSRole(role DTLSRole) error {
 	if role != DTLSRoleClient && role != DTLSRoleServer {
 		return errSettingEngineSetAnsweringDTLSRole
@@ -487,15 +473,24 @@ func (e *SettingEngine) SetSDPMediaLevelFingerprints(sdpMediaLevelFingerprints b
 
 // SetICETCPMux enables ICE-TCP when set to a non-nil value. Make sure that
 // NetworkTypeTCP4 or NetworkTypeTCP6 is enabled as well.
-func (e *SettingEngine) SetICETCPMux(tcpMux ice.TCPMux) {
+func (e *SettingEngine) SetICETCPMux(tcpMux ICETCPMux) {
 	e.iceTCPMux = tcpMux
 }
 
 // SetICEUDPMux allows ICE traffic to come through a single UDP port, drastically
 // simplifying deployments where ports will need to be opened/forwarded.
 // UDPMux should be started prior to creating PeerConnections.
-func (e *SettingEngine) SetICEUDPMux(udpMux ice.UDPMux) {
+func (e *SettingEngine) SetICEUDPMux(udpMux ICEUDPMux) {
 	e.iceUDPMux = udpMux
+}
+
+// SetICEUDPMuxSrflx allows ICE traffic from server reflexive candidates to be
+// multiplexed onto a single UDP port. This enables STUN binding requests, used
+// to gather server reflexive candidates, to share the same port as host
+// candidates instead of allocating an additional port per PeerConnection.
+// The mux should be started prior to creating PeerConnections.
+func (e *SettingEngine) SetICEUDPMuxSrflx(udpMuxSrflx ice.UniversalUDPMux) {
+	e.iceUDPMuxSrflx = udpMuxSrflx
 }
 
 // SetICEProxyDialer sets the proxy dialer interface based on golang.org/x/net/proxy.
@@ -543,17 +538,31 @@ func (e *SettingEngine) SetReceiveMTU(receiveMTU uint) {
 	e.receiveMTU = receiveMTU
 }
 
+// SetDTLSMinVersion sets the minimum supported DTLS version.
+// The default is DTLS 1.2. A zero value restores the default.
+func (e *SettingEngine) SetDTLSMinVersion(version protocol.Version) {
+	e.dtls.minVersion = version
+}
+
+// SetDTLSMaxVersion sets the maximum supported DTLS version.
+// The default is DTLS 1.3. A zero value restores the default.
+func (e *SettingEngine) SetDTLSMaxVersion(version protocol.Version) {
+	e.dtls.maxVersion = version
+}
+
 // SetDTLSRetransmissionInterval sets the retranmission interval for DTLS.
 func (e *SettingEngine) SetDTLSRetransmissionInterval(interval time.Duration) {
 	e.dtls.retransmissionInterval = interval
 }
 
 // SetDTLSInsecureSkipHelloVerify sets the skip HelloVerify flag for DTLS.
-// If true and when acting as DTLS server, will allow client to skip hello verify phase and
-// receive ServerHello after initial ClientHello. This will mean faster connect times,
-// but will have lower DoS attack resistance.
+//
+// The HelloVerifyRequest cookie exchange is skipped by default when using a
+// full ICE agent, since ICE connectivity checks have already validated the
+// remote address. It is enabled by default when using an ICE Lite agent.
+// This setting overrides the default when acting as DTLS server.
 func (e *SettingEngine) SetDTLSInsecureSkipHelloVerify(skip bool) {
-	e.dtls.insecureSkipHelloVerify = skip
+	e.dtls.insecureSkipHelloVerify = &skip
 }
 
 // SetDTLSDisableInsecureSkipVerify sets the disable skip insecure verify flag for DTLS.
@@ -584,6 +593,7 @@ func (e *SettingEngine) SetDTLSExtendedMasterSecret(extendedMasterSecret dtls.Ex
 }
 
 // SetDTLSClientAuth sets the client auth type for DTLS.
+// WebRTC requires a peer certificate even when DTLS client auth is optional.
 func (e *SettingEngine) SetDTLSClientAuth(clientAuth dtls.ClientAuthType) {
 	e.dtls.clientAuth = &clientAuth
 }
@@ -631,13 +641,13 @@ func (e *SettingEngine) SetSCTPMaxMessageSize(maxMessageSize uint32) {
 // SetDTLSCipherSuites allows the user to specify a list of DTLS CipherSuites.
 // This allow to control which ciphers implemented by pion/dtls are used during the DTLS handshake.
 // It can be used for DTLS connection hardening.
-func (e *SettingEngine) SetDTLSCipherSuites(cipherSuites ...dtls.CipherSuiteID) {
+func (e *SettingEngine) SetDTLSCipherSuites(cipherSuites ...dtlsCipherSuite.ID) {
 	e.dtls.cipherSuites = cipherSuites
 }
 
 // SetDTLSCustomerCipherSuites allows the user to specify a list of custom DTLS CipherSuites.
 // It allows to use custom/private DTLS CipherSuites in addition to the ones implemented by pion/dtls.
-func (e *SettingEngine) SetDTLSCustomerCipherSuites(customCipherSuites func() []dtls.CipherSuite) {
+func (e *SettingEngine) SetDTLSCustomerCipherSuites(customCipherSuites func() []dtlsCipherSuite.Suite) {
 	e.dtls.customCipherSuites = customCipherSuites
 }
 
@@ -654,9 +664,10 @@ func (e *SettingEngine) SetDTLSServerHelloMessageHook(hook func(handshake.Messag
 }
 
 // SetDTLSCertificateRequestMessageHook if not nil, is called when a DTLS Certificate Request message is sent
-// from a client. The returned handshake message replaces the original message.
+// from a server using DTLS 1.2 or 1.3. The hook receives a *dtls12.MessageCertificateRequest
+// or *dtls13.MessageCertificateRequest. The returned handshake message replaces the original message.
 func (e *SettingEngine) SetDTLSCertificateRequestMessageHook(
-	hook func(handshake.MessageCertificateRequest) handshake.Message,
+	hook func(handshake.Message) handshake.Message,
 ) {
 	e.dtls.certificateRequestMessageHook = hook
 }
@@ -700,22 +711,6 @@ func (e *SettingEngine) SetICEBindingRequestHandler(
 	bindingRequestHandler func(m *stun.Message, local, remote ice.Candidate, pair *ice.CandidatePair) bool,
 ) {
 	e.iceBindingRequestHandler = bindingRequestHandler
-}
-
-// SetFireOnTrackBeforeFirstRTP sets if firing the OnTrack event should happen
-// before any RTP packets are received. Setting this to true will
-// have the Track's Codec and PayloadTypes be initially set to their
-// zero values in the OnTrack handler.
-// Note: This does not yet affect simulcast tracks.
-func (e *SettingEngine) SetFireOnTrackBeforeFirstRTP(fireOnTrackBeforeFirstRTP bool) {
-	e.fireOnTrackBeforeFirstRTP = fireOnTrackBeforeFirstRTP
-}
-
-// DisableCloseByDTLS sets if the connection should be closed when dtls transport is closed.
-// Setting this to true will keep the connection open when dtls transport is closed
-// and relies on the ice failed state to detect the connection is interrupted.
-func (e *SettingEngine) DisableCloseByDTLS(isEnabled bool) {
-	e.disableCloseByDTLS = isEnabled
 }
 
 // SetHandleUndeclaredSSRCWithoutAnswer controls if an SDP answer is required for

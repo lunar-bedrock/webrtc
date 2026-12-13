@@ -14,11 +14,12 @@ import (
 	"time"
 
 	"github.com/pion/datachannel"
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/crypto/elliptic"
-	"github.com/pion/dtls/v3/pkg/protocol/handshake"
-	"github.com/pion/ice/v4"
-	"github.com/pion/stun/v4"
+	"github.com/pion/dtls/v4"
+	dtlsCipherSuite "github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
+	"github.com/pion/dtls/v4/pkg/crypto/elliptic"
+	"github.com/pion/dtls/v4/pkg/protocol/handshake"
+	"github.com/pion/ice/v5"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/net/proxy"
@@ -127,18 +128,6 @@ func TestDetachDataChannels(t *testing.T) {
 	assert.True(t, s.detach.DataChannels, "Failed to enable detached data channels.")
 }
 
-func TestSetNAT1To1IPs(t *testing.T) {
-	settingEngine := SettingEngine{}
-	assert.Nil(t, settingEngine.candidates.NAT1To1IPs)
-	assert.Equal(t, ICECandidateType(0), settingEngine.candidates.NAT1To1IPCandidateType)
-
-	ips := []string{"1.2.3.4"}
-	typ := ICECandidateTypeHost
-	settingEngine.SetNAT1To1IPs(ips, typ)
-	assert.Equal(t, ips, settingEngine.candidates.NAT1To1IPs, "Failed to set NAT1To1IPs")
-	assert.Equal(t, typ, settingEngine.candidates.NAT1To1IPCandidateType, "Failed to set NAT1To1IPCandidateType")
-}
-
 func TestSettingEngine_SetICEAddressRewriteRules_EmptyClears(t *testing.T) {
 	se := SettingEngine{}
 	assert.Nil(t, se.candidates.addressRewriteRules)
@@ -147,11 +136,10 @@ func TestSettingEngine_SetICEAddressRewriteRules_EmptyClears(t *testing.T) {
 	assert.NotNil(t, se.candidates.addressRewriteRules)
 	assert.Len(t, se.candidates.addressRewriteRules, 1)
 
-	se.SetNAT1To1IPs([]string{"203.0.113.1"}, ICECandidateTypeHost)
 	assert.NoError(t, se.SetICEAddressRewriteRules())
 	assert.Nil(t, se.candidates.addressRewriteRules)
 
-	assert.ErrorIs(t, se.SetICEAddressRewriteRules(ICEAddressRewriteRule{External: []string{"198.51.100.2"}, AsCandidateType: ICECandidateTypeHost, Mode: ICEAddressRewriteReplace}), errAddressRewriteWithNAT1To1)
+	assert.NoError(t, se.SetICEAddressRewriteRules(ICEAddressRewriteRule{External: []string{"198.51.100.2"}, AsCandidateType: ICECandidateTypeHost, Mode: ICEAddressRewriteReplace}))
 }
 
 // ExampleSettingEngine_SetICEAddressRewriteRules_replaceHost demonstrates
@@ -393,84 +381,13 @@ func TestSetHooks(t *testing.T) {
 	settingEngine.SetDTLSServerHelloMessageHook(func(msg handshake.MessageServerHello) handshake.Message {
 		return &msg
 	})
-	settingEngine.SetDTLSCertificateRequestMessageHook(func(msg handshake.MessageCertificateRequest) handshake.Message {
-		return &msg
+	settingEngine.SetDTLSCertificateRequestMessageHook(func(msg handshake.Message) handshake.Message {
+		return msg
 	})
 
 	assert.NotNil(t, settingEngine.dtls.clientHelloMessageHook, "Failed to set DTLS Client Hello Hook")
 	assert.NotNil(t, settingEngine.dtls.serverHelloMessageHook, "Failed to set DTLS Server Hello Hook")
 	assert.NotNil(t, settingEngine.dtls.certificateRequestMessageHook, "Failed to set DTLS Certificate Request Hook")
-}
-
-func TestSetFireOnTrackBeforeFirstRTP(t *testing.T) {
-	lim := test.TimeOut(time.Second * 30)
-	defer lim.Stop()
-
-	report := test.CheckRoutines(t)
-	defer report()
-
-	settingEngine := SettingEngine{}
-	settingEngine.SetFireOnTrackBeforeFirstRTP(true)
-
-	mediaEngineOne := &MediaEngine{}
-	assert.NoError(t, mediaEngineOne.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeType: "video/VP8", ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil}, PayloadType: 100}, RTPCodecTypeVideo))
-
-	mediaEngineTwo := &MediaEngine{}
-	assert.NoError(t, mediaEngineTwo.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeType: "video/VP8", ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil}, PayloadType: 200}, RTPCodecTypeVideo))
-
-	offerer, err := NewAPI(WithMediaEngine(mediaEngineOne), WithSettingEngine(settingEngine)).NewPeerConnection(Configuration{})
-	assert.NoError(t, err)
-
-	answerer, err := NewAPI(WithMediaEngine(mediaEngineTwo)).NewPeerConnection(Configuration{})
-	assert.NoError(t, err)
-
-	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
-	assert.NoError(t, err)
-
-	_, err = offerer.AddTransceiverFromKind(RTPCodecTypeVideo)
-	assert.NoError(t, err)
-
-	_, err = answerer.AddTrack(track)
-	assert.NoError(t, err)
-
-	onTrackFired, onTrackFiredFunc := context.WithCancel(context.Background())
-	offerer.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
-		_, _, err = track.Read(make([]byte, 1500))
-		assert.NoError(t, err)
-		assert.Equal(t, track.PayloadType(), PayloadType(100))
-		assert.Equal(t, track.Codec().RTPCodecCapability.MimeType, "video/VP8")
-
-		onTrackFiredFunc()
-	})
-
-	assert.NoError(t, signalPair(offerer, answerer))
-
-	sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{track})
-
-	closePairNow(t, offerer, answerer)
-}
-
-func TestDisableCloseByDTLS(t *testing.T) {
-	lim := test.TimeOut(time.Second * 30)
-	defer lim.Stop()
-
-	report := test.CheckRoutines(t)
-	defer report()
-
-	s := SettingEngine{}
-	s.DisableCloseByDTLS(true)
-
-	offer, answer, err := NewAPI(WithSettingEngine(s)).newPair(Configuration{})
-	assert.NoError(t, err)
-
-	assert.NoError(t, signalPair(offer, answer))
-
-	<-untilConnectionState(PeerConnectionStateConnected, offer, answer)
-	assert.NoError(t, answer.Close())
-
-	time.Sleep(time.Second)
-	assert.True(t, offer.ConnectionState() == PeerConnectionStateConnected)
-	assert.NoError(t, offer.Close())
 }
 
 func TestEnableDataChannelBlockWrite(t *testing.T) {
@@ -559,7 +476,7 @@ func TestSettingEngine_CandidateFiltersAndNetworkTypes(t *testing.T) {
 	assert.Equal(t, nts, se.candidates.ICENetworkTypes)
 
 	ifFilter := func(name string) bool { return name == "eth0" }
-	ipFilter := func(ip net.IP) bool { return ip.IsLoopback() }
+	ipFilter := func(info IPFilterInfo) bool { return info.IP.IsLoopback() }
 	remoteIPFilter := func(ip net.IP) bool { return ip.IsPrivate() }
 
 	se.SetInterfaceFilter(ifFilter)
@@ -572,7 +489,7 @@ func TestSettingEngine_CandidateFiltersAndNetworkTypes(t *testing.T) {
 	assert.NotNil(t, se.candidates.RemoteIPFilter)
 	assert.True(t, se.candidates.InterfaceFilter("eth0"))
 	assert.False(t, se.candidates.InterfaceFilter("wlan0"))
-	assert.True(t, se.candidates.IPFilter(net.IPv4(127, 0, 0, 1)))
+	assert.True(t, se.candidates.IPFilter(IPFilterInfo{IP: net.IPv4(127, 0, 0, 1)}))
 	assert.True(t, se.candidates.RemoteIPFilter(net.IPv4(10, 0, 0, 1)))
 	assert.False(t, se.candidates.RemoteIPFilter(net.IPv4(8, 8, 8, 8)))
 	assert.True(t, se.candidates.IncludeLoopbackCandidate)
@@ -637,17 +554,21 @@ func TestSettingEngine_DTLSSetters(t *testing.T) {
 	se.SetDTLSClientCAs(clientCAs)
 	se.SetDTLSRootCAs(rootCAs)
 	se.SetDTLSKeyLogWriter(&keyBuf)
-	se.SetDTLSCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+	se.SetDTLSCipherSuites(dtlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, dtlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
 	se.SetDTLSSupportedProtocols("webrtc")
 
 	called := false
-	se.SetDTLSCustomerCipherSuites(func() []dtls.CipherSuite {
+	se.SetDTLSCustomerCipherSuites(func() []dtlsCipherSuite.Suite {
 		called = true
 
 		return nil
 	})
 
-	assert.True(t, se.dtls.insecureSkipHelloVerify)
+	assert.True(t, *se.dtls.insecureSkipHelloVerify)
+	se.SetDTLSInsecureSkipHelloVerify(false)
+	assert.False(t, *se.dtls.insecureSkipHelloVerify)
+	se.SetDTLSInsecureSkipHelloVerify(true)
+	assert.True(t, *se.dtls.insecureSkipHelloVerify)
 	assert.True(t, se.dtls.disableInsecureSkipVerify)
 	assert.Equal(t, dtls.RequireExtendedMasterSecret, se.dtls.extendedMasterSecret)
 	assert.NotNil(t, se.dtls.clientAuth)
@@ -656,7 +577,7 @@ func TestSettingEngine_DTLSSetters(t *testing.T) {
 	assert.Equal(t, rootCAs, se.dtls.rootCAs)
 	_, _ = se.dtls.keyLogWriter.Write([]byte("test"))
 	assert.NotZero(t, keyBuf.Len())
-	assert.Equal(t, []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}, se.dtls.cipherSuites)
+	assert.Equal(t, []dtlsCipherSuite.ID{dtlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, dtlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}, se.dtls.cipherSuites)
 	_ = se.dtls.customCipherSuites()
 	assert.Equal(t, []string{"webrtc"}, se.dtls.supportedProtocols)
 	assert.True(t, called)

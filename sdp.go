@@ -6,19 +6,20 @@
 package webrtc
 
 import (
+	"cmp"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 
-	"github.com/pion/ice/v4"
+	"github.com/pion/ice/v5"
 	"github.com/pion/logging"
 	"github.com/pion/sdp/v3"
+	"github.com/pion/webrtc/v5/internal/fmtp"
 )
 
 // trackDetails represents any media source that can be represented in a SDP
@@ -29,8 +30,8 @@ type trackDetails struct {
 	streamID string
 	id       string
 	ssrcs    []SSRC
-	rtxSsrc  *SSRC
-	fecSsrc  *SSRC
+	rtxSsrc  []*SSRC
+	fecSsrc  []*SSRC
 	rids     []string
 }
 
@@ -75,183 +76,146 @@ func filterTrackWithSSRC(incomingTracks []trackDetails, ssrc SSRC) []trackDetail
 
 // extract all trackDetails from an SDP.
 //
-//nolint:cyclop
+//nolint:cyclop,nestif
 func trackDetailsFromSDP(
 	log logging.LeveledLogger,
 	s *sdp.SessionDescription,
 ) (incomingTracks []trackDetails) {
 	for _, media := range s.MediaDescriptions {
-		tracksInMediaSection := []trackDetails{}
-		rtxRepairFlows := map[uint64]uint64{}
-		fecRepairFlows := map[uint64]uint64{}
+		if isRejectedMediaSection(media) {
+			continue
+		}
 
-		// Plan B can have multiple tracks in a single media section
-		streamID := ""
-		trackID := ""
-
-		// If media section is recvonly or inactive skip
 		direction := getPeerDirection(media, s)
 		if direction == RTPTransceiverDirectionRecvonly || direction == RTPTransceiverDirectionInactive {
 			continue
 		}
 
-		midValue := getMidValue(media)
-		if midValue == "" {
+		track := trackDetails{
+			mid:  getMidValue(media),
+			kind: NewRTPCodecType(media.MediaName.Media),
+		}
+		if track.mid == "" || track.kind == 0 {
 			continue
 		}
 
-		codecType := NewRTPCodecType(media.MediaName.Media)
-		if codecType == 0 {
-			continue
+		// Resolve repair streams before selecting the media SSRC, regardless of attribute order.
+		rtxRepairFlows := map[SSRC]SSRC{}
+		fecRepairFlows := map[SSRC]SSRC{}
+		for _, attr := range media.Attributes {
+			if attr.Key != sdp.AttrKeySSRCGroup {
+				continue
+			}
+			fields := strings.Fields(attr.Value)
+			if len(fields) > 0 && fields[0] == ssrcGroupSimulcast && len(track.ssrcs) == 0 {
+				for _, field := range fields[1:] {
+					value, err := strconv.ParseUint(field, 10, 32)
+					if err != nil {
+						log.Warnf("Failed to parse SSRC: %v", err)
+
+						continue
+					}
+					track.ssrcs = append(track.ssrcs, SSRC(value))
+				}
+			}
+			if len(fields) != 3 || (fields[0] != sdp.SemanticTokenFlowIdentification &&
+				fields[0] != sdp.SemanticTokenForwardErrorCorrectionFramework) {
+				continue
+			}
+			base, err := strconv.ParseUint(fields[1], 10, 32)
+			if err != nil {
+				log.Warnf("Failed to parse SSRC: %v", err)
+
+				continue
+			}
+			repair, err := strconv.ParseUint(fields[2], 10, 32)
+			if err != nil {
+				log.Warnf("Failed to parse SSRC: %v", err)
+
+				continue
+			}
+			if fields[0] == sdp.SemanticTokenFlowIdentification {
+				rtxRepairFlows[SSRC(repair)] = SSRC(base)
+			} else {
+				fecRepairFlows[SSRC(repair)] = SSRC(base)
+			}
 		}
 
 		for _, attr := range media.Attributes {
-			switch attr.Key {
-			case sdp.AttrKeySSRCGroup:
-				split := strings.Split(attr.Value, " ")
-				if split[0] == sdp.SemanticTokenFlowIdentification { //nolint:nestif
-					// Add rtx ssrcs to blacklist, to avoid adding them as tracks
-					// Essentially lines like `a=ssrc-group:FID 2231627014 632943048` are processed by this section
-					// as this declares that the second SSRC (632943048) is a rtx repair flow (RFC4588) for the first
-					// (2231627014) as specified in RFC5576
-					if len(split) == 3 {
-						baseSsrc, err := strconv.ParseUint(split[1], 10, 32)
-						if err != nil {
-							log.Warnf("Failed to parse SSRC: %v", err)
+			if attr.Key != sdp.AttrKeySSRC {
+				continue
+			}
+			fields := strings.Fields(attr.Value)
+			if len(fields) == 0 {
+				continue
+			}
+			value, err := strconv.ParseUint(fields[0], 10, 32)
+			if err != nil {
+				log.Warnf("Failed to parse SSRC: %v", err)
 
-							continue
-						}
-						rtxRepairFlow, err := strconv.ParseUint(split[2], 10, 32)
-						if err != nil {
-							log.Warnf("Failed to parse SSRC: %v", err)
-
-							continue
-						}
-						rtxRepairFlows[rtxRepairFlow] = baseSsrc
-						tracksInMediaSection = filterTrackWithSSRC(
-							tracksInMediaSection,
-							SSRC(rtxRepairFlow),
-						) // Remove if rtx was added as track before
-						for i := range tracksInMediaSection {
-							if tracksInMediaSection[i].ssrcs[0] == SSRC(baseSsrc) {
-								repairSsrc := SSRC(rtxRepairFlow)
-								tracksInMediaSection[i].rtxSsrc = &repairSsrc
-							}
-						}
-					}
-				} else if split[0] == sdp.SemanticTokenForwardErrorCorrectionFramework {
-					// Similar to above, lines like `a=ssrc-group:FEC-FR aaaaa bbbbb`
-					// means for video ssrc aaaaa, there's a FEC track bbbbb
-					if len(split) == 3 {
-						baseSsrc, err := strconv.ParseUint(split[1], 10, 32)
-						if err != nil {
-							log.Warnf("Failed to parse SSRC: %v", err)
-
-							continue
-						}
-						fecRepairFlow, err := strconv.ParseUint(split[2], 10, 32)
-						if err != nil {
-							log.Warnf("Failed to parse SSRC: %v", err)
-
-							continue
-						}
-						fecRepairFlows[fecRepairFlow] = baseSsrc
-						tracksInMediaSection = filterTrackWithSSRC(
-							tracksInMediaSection,
-							SSRC(fecRepairFlow),
-						) // Remove if fec was added as track before
-						for i := range tracksInMediaSection {
-							if tracksInMediaSection[i].ssrcs[0] == SSRC(baseSsrc) {
-								repairSsrc := SSRC(fecRepairFlow)
-								tracksInMediaSection[i].fecSsrc = &repairSsrc
-							}
-						}
-					}
-				}
-
-			// Handle `a=msid:<stream_id> <track_label>` for Unified plan. The first value is the same as MediaStream.id
-			// in the browser and can be used to figure out which tracks belong to the same stream. The browser should
-			// figure this out automatically when an ontrack event is emitted on RTCPeerConnection.
-			case sdp.AttrKeyMsid:
-				split := strings.Split(attr.Value, " ")
-				if len(split) == 2 {
-					streamID = split[0]
-					trackID = split[1]
-				}
-
-			case sdp.AttrKeySSRC:
-				split := strings.Split(attr.Value, " ")
-				ssrc, err := strconv.ParseUint(split[0], 10, 32)
-				if err != nil {
-					log.Warnf("Failed to parse SSRC: %v", err)
-
-					continue
-				}
-
-				if _, ok := rtxRepairFlows[ssrc]; ok {
-					continue // This ssrc is a RTX repair flow, ignore
-				}
-				if _, ok := fecRepairFlows[ssrc]; ok {
-					continue // This ssrc is a FEC repair flow, ignore
-				}
-
-				if len(split) == 3 && strings.HasPrefix(split[1], "msid:") {
-					streamID = split[1][len("msid:"):]
-					trackID = split[2]
-				}
-
-				isNewTrack := true
-				trackDetails := &trackDetails{}
-				for i := range tracksInMediaSection {
-					for j := range tracksInMediaSection[i].ssrcs {
-						if tracksInMediaSection[i].ssrcs[j] == SSRC(ssrc) {
-							trackDetails = &tracksInMediaSection[i]
-							isNewTrack = false
-						}
-					}
-				}
-
-				trackDetails.mid = midValue
-				trackDetails.kind = codecType
-				trackDetails.streamID = streamID
-				trackDetails.id = trackID
-				trackDetails.ssrcs = []SSRC{SSRC(ssrc)}
-
-				for r, baseSsrc := range rtxRepairFlows {
-					if baseSsrc == ssrc {
-						repairSsrc := SSRC(r) //nolint:gosec // G115
-						trackDetails.rtxSsrc = &repairSsrc
-					}
-				}
-				for r, baseSsrc := range fecRepairFlows {
-					if baseSsrc == ssrc {
-						fecSsrc := SSRC(r) //nolint:gosec // G115
-						trackDetails.fecSsrc = &fecSsrc
-					}
-				}
-
-				if isNewTrack {
-					tracksInMediaSection = append(tracksInMediaSection, *trackDetails)
-				}
+				continue
+			}
+			ssrc := SSRC(value)
+			if _, ok := rtxRepairFlows[ssrc]; ok {
+				continue
+			}
+			if _, ok := fecRepairFlows[ssrc]; ok {
+				continue
+			}
+			if len(track.ssrcs) == 0 {
+				track.ssrcs = []SSRC{ssrc}
+			}
+			if track.ssrcs[0] != ssrc {
+				continue
+			}
+			if len(fields) == 3 && strings.HasPrefix(fields[1], "msid:") {
+				track.streamID = strings.TrimPrefix(fields[1], "msid:")
+				track.id = fields[2]
 			}
 		}
 
-		if rids := getRids(media); len(rids) != 0 && trackID != "" && streamID != "" {
-			simulcastTrack := trackDetails{
-				mid:      midValue,
-				kind:     codecType,
-				streamID: streamID,
-				id:       trackID,
-				rids:     []string{},
+		if msid, ok := media.Attribute(sdp.AttrKeyMsid); ok {
+			if fields := strings.Fields(msid); len(fields) == 2 {
+				track.streamID, track.id = fields[0], fields[1]
 			}
-			for _, rid := range rids {
-				simulcastTrack.rids = append(simulcastTrack.rids, rid.id)
-			}
-
-			tracksInMediaSection = []trackDetails{simulcastTrack}
 		}
 
-		incomingTracks = append(incomingTracks, tracksInMediaSection...)
+		if track.id != "" && track.streamID != "" {
+			for _, rid := range getRids(media) {
+				if rid.direction != sdpRidDirectionRecv {
+					track.rids = append(track.rids, rid.id)
+				}
+			}
+		}
+		switch {
+		case len(track.rids) != 0:
+			track.ssrcs = nil
+		case len(track.ssrcs) != 0:
+			ssrcPositions := make(map[SSRC]int, len(track.ssrcs))
+			for pos, ssrc := range slices.Backward(track.ssrcs) {
+				ssrcPositions[ssrc] = pos
+			}
+			for repair, base := range rtxRepairFlows {
+				if pos, ok := ssrcPositions[base]; ok {
+					if track.rtxSsrc == nil {
+						track.rtxSsrc = make([]*SSRC, len(track.ssrcs))
+					}
+					track.rtxSsrc[pos] = &repair
+				}
+			}
+			for repair, base := range fecRepairFlows {
+				if pos, ok := ssrcPositions[base]; ok {
+					if track.fecSsrc == nil {
+						track.fecSsrc = make([]*SSRC, len(track.ssrcs))
+					}
+					track.fecSsrc[pos] = &repair
+				}
+			}
+		default:
+			continue
+		}
+
+		incomingTracks = append(incomingTracks, track)
 	}
 
 	return incomingTracks
@@ -269,50 +233,98 @@ func trackDetailsToRTPReceiveParameters(trackDetails *trackDetails) RTPReceivePa
 			encodings[i].SSRC = trackDetails.ssrcs[i]
 		}
 
-		if trackDetails.rtxSsrc != nil {
-			encodings[i].RTX.SSRC = *trackDetails.rtxSsrc
+		if len(trackDetails.rtxSsrc) > i && trackDetails.rtxSsrc[i] != nil {
+			encodings[i].RTX.SSRC = *trackDetails.rtxSsrc[i]
 		}
 
-		if trackDetails.fecSsrc != nil {
-			encodings[i].FEC.SSRC = *trackDetails.fecSsrc
+		if len(trackDetails.fecSsrc) > i && trackDetails.fecSsrc[i] != nil {
+			encodings[i].FEC.SSRC = *trackDetails.fecSsrc[i]
 		}
 	}
 
 	return RTPReceiveParameters{Encodings: encodings}
 }
 
-func getRids(media *sdp.MediaDescription) []*simulcastRid { // nolint:cyclop
+func getRids(media *sdp.MediaDescription) []*simulcastRid { //nolint:cyclop
 	rids := []*simulcastRid{}
+	ridsByID := map[string]*simulcastRid{}
 	var simulcastAttr string
 	for _, attr := range media.Attributes {
 		if attr.Key == sdpAttributeRid {
 			split := strings.Split(attr.Value, " ")
-			rids = append(rids, &simulcastRid{id: split[0], attrValue: attr.Value})
+			rid := &simulcastRid{id: split[0], attrValue: attr.Value}
+			if len(split) > 1 {
+				rid.direction = split[1]
+			}
+			rids = append(rids, rid)
+			if _, ok := ridsByID[rid.id]; !ok {
+				ridsByID[rid.id] = rid
+			}
 		} else if attr.Key == sdpAttributeSimulcast {
 			simulcastAttr = attr.Value
 		}
 	}
-	// process paused stream like "a=simulcast:send 1;~2;~3"
-	if simulcastAttr != "" {
-		if space := strings.Index(simulcastAttr, " "); space > 0 {
-			simulcastAttr = simulcastAttr[space+1:]
+	// Prefer the send list when both directions are present (RFC 8853).
+	fields := strings.Fields(simulcastAttr)
+	simulcastAttr = ""
+	for i := 0; i+1 < len(fields); i += 2 {
+		if fields[i] == "send" || (fields[i] == "recv" && simulcastAttr == "") {
+			simulcastAttr = fields[i+1]
 		}
-		ridStates := strings.SplitSeq(simulcastAttr, ";")
-		for ridState := range ridStates {
-			if len(ridState) > 0 && ridState[:1] == "~" {
-				ridID := ridState[1:]
-				for _, rid := range rids {
-					if rid.id == ridID {
-						rid.paused = true
+	}
+	simulcastOrder := map[string]int{}
+	for _, scID := range strings.FieldsFunc(simulcastAttr, func(r rune) bool { return r == ';' || r == ',' }) {
+		ridID, paused := strings.CutPrefix(scID, "~")
+		if rid := ridsByID[ridID]; paused && rid != nil {
+			rid.paused = true
+		}
+		if _, ok := simulcastOrder[ridID]; !ok {
+			simulcastOrder[ridID] = len(simulcastOrder)
+		}
+	}
+	orderOf := func(id string) int {
+		if idx, ok := simulcastOrder[id]; ok {
+			return idx
+		}
 
-						break
-					}
-				}
+		return len(simulcastOrder)
+	}
+	slices.SortStableFunc(rids, func(a, b *simulcastRid) int {
+		return cmp.Compare(orderOf(a.id), orderOf(b.id))
+	})
+
+	return rids
+}
+
+// checkAnswerRids rejects an answer that announces simulcast rids the matching
+// media section of our offer did not offer to receive. An answer may only keep
+// or drop the rids it was offered, it cannot add any (RFC 8853 Section 5.3.2).
+func checkAnswerRids(offer, answer *sdp.SessionDescription) error {
+	offeredRids := map[string]map[string]bool{}
+	for _, media := range offer.MediaDescriptions {
+		midValue := getMidValue(media)
+		offeredRids[midValue] = map[string]bool{}
+		for _, rid := range getRids(media) {
+			if rid.direction == sdpRidDirectionRecv {
+				offeredRids[midValue][rid.id] = true
 			}
 		}
 	}
 
-	return rids
+	for _, media := range answer.MediaDescriptions {
+		midValue := getMidValue(media)
+		for _, rid := range getRids(media) {
+			// A rid the remote only wants to receive cannot make us receive anything.
+			if rid.direction == sdpRidDirectionRecv {
+				continue
+			}
+			if !offeredRids[midValue][rid.id] {
+				return fmt.Errorf("%w: mid %q rid %q", errPeerConnSimulcastRidNotOffered, midValue, rid.id)
+			}
+		}
+	}
+
+	return nil
 }
 
 func addCandidatesToMediaDescriptions(
@@ -360,16 +372,13 @@ func addCandidatesToMediaDescriptions(
 
 func addDataMediaSection(
 	descr *sdp.SessionDescription,
-	shouldAddCandidates bool,
 	dtlsFingerprints []DTLSFingerprint,
 	midValue string,
 	iceParams ICEParameters,
-	candidates []ICECandidate,
 	dtlsRole sdp.ConnectionRole,
-	iceGatheringState ICEGatheringState,
 	sctpMaxMessageSize uint32,
 	sctpInit []byte,
-) error {
+) {
 	media := (&sdp.MediaDescription{
 		MediaName: sdp.MediaName{
 			Media:   mediaSectionApplication,
@@ -399,19 +408,95 @@ func addDataMediaSection(
 		media = media.WithFingerprint(f.Algorithm, strings.ToUpper(f.Value))
 	}
 
-	if shouldAddCandidates {
-		if err := addCandidatesToMediaDescriptions(candidates, media, iceGatheringState); err != nil {
+	descr.WithMedia(media)
+}
+
+// Initial offers need candidates on every non-bundle-only section: the answer
+// can reject the proposed BUNDLE tag and select another section. Once BUNDLE is
+// negotiated, candidates belong on its tag.
+// https://www.rfc-editor.org/rfc/rfc9143.html#section-7.1.3
+func populateSDPCandidates(
+	description *sdp.SessionDescription,
+	candidates []ICECandidate,
+	state ICEGatheringState,
+	initialOffer bool,
+) error {
+	for _, section := range candidateMediaSections(description, initialOffer) {
+		if err := addCandidatesToMediaDescriptions(candidates, section.MediaDescription, state); err != nil {
 			return err
 		}
 	}
 
-	descr.WithMedia(media)
-
 	return nil
 }
 
+func candidateMediaSections(description *sdp.SessionDescription, initialOffer bool) []identifiedMediaDescription {
+	if description == nil {
+		return nil
+	}
+
+	if !initialOffer {
+		if section, ok := selectCandidateMediaSection(description); ok && section.MediaDescription.MediaName.Port.Value != 0 {
+			return []identifiedMediaDescription{*section}
+		}
+
+		return nil
+	}
+
+	var sections []identifiedMediaDescription
+	for index, media := range description.MediaDescriptions {
+		_, bundleOnly := media.Attribute("bundle-only")
+		if media.MediaName.Port.Value == 0 || bundleOnly {
+			continue
+		}
+		sections = append(sections, identifiedMediaDescription{
+			MediaDescription: media,
+			SDPMid:           getMidValue(media),
+			SDPMLineIndex:    uint16(index), //nolint:gosec // G115
+		})
+	}
+
+	return sections
+}
+
+// localCandidateMediaSections selects where local candidates belong using the
+// negotiated answer when available.
+func localCandidateMediaSections(
+	local, currentLocal, currentRemote *SessionDescription,
+) []identifiedMediaDescription {
+	if local == nil {
+		return nil
+	}
+	description := localCandidateDescription(local, currentLocal, currentRemote)
+	initialOffer := local.Type == SDPTypeOffer && currentRemote == nil
+
+	sections := candidateMediaSections(description, initialOffer)
+	for index := range sections {
+		media := getByMid(sections[index].SDPMid, local)
+		if media == nil {
+			return nil
+		}
+		sections[index].MediaDescription = media
+	}
+
+	return sections
+}
+
+func localCandidateDescription(local, currentLocal, currentRemote *SessionDescription) *sdp.SessionDescription {
+	if local == nil {
+		return nil
+	}
+	// A pending offer must not use the answer from the previous negotiation.
+	if local == currentLocal && local.Type == SDPTypeOffer &&
+		currentRemote != nil && currentRemote.Type == SDPTypeAnswer {
+		return currentRemote.parsed
+	}
+
+	return local.parsed
+}
+
 func populateLocalCandidates(
-	sessionDescription *SessionDescription,
+	sessionDescription, currentLocal, currentRemote *SessionDescription,
 	i *ICEGatherer,
 	iceGatheringState ICEGatheringState,
 ) *SessionDescription {
@@ -424,15 +509,28 @@ func populateLocalCandidates(
 		return sessionDescription
 	}
 
+	// GetLocalCandidates may change the order of candidates.
+	// Sort them so that SDP generation returns same value everytime
+	slices.SortFunc(candidates, func(a, b ICECandidate) int {
+		return cmp.Compare(a.statsID, b.statsID)
+	})
+
 	// Candidate population must not mutate the stored SDP, which can still be
 	// read by SetLocalDescription after it releases the PeerConnection lock.
 	parsed := *sessionDescription.parsed
-	if len(parsed.MediaDescriptions) > 0 {
-		parsed.MediaDescriptions = slices.Clone(parsed.MediaDescriptions)
-		mediaDescr := *parsed.MediaDescriptions[0]
-		mediaDescr.Attributes = slices.Clone(mediaDescr.Attributes)
-		parsed.MediaDescriptions[0] = &mediaDescr
-		if err = addCandidatesToMediaDescriptions(candidates, &mediaDescr, iceGatheringState); err != nil {
+	parsed.MediaDescriptions = slices.Clone(parsed.MediaDescriptions)
+	for index, media := range parsed.MediaDescriptions {
+		cloned := *media
+		cloned.Attributes = slices.Clone(media.Attributes)
+		parsed.MediaDescriptions[index] = &cloned
+	}
+	local := *sessionDescription
+	local.parsed = &parsed
+	if currentLocal == sessionDescription {
+		currentLocal = &local
+	}
+	for _, section := range localCandidateMediaSections(&local, currentLocal, currentRemote) {
+		if err = addCandidatesToMediaDescriptions(candidates, section.MediaDescription, iceGatheringState); err != nil {
 			return sessionDescription
 		}
 	}
@@ -451,104 +549,111 @@ func populateLocalCandidates(
 
 //nolint:cyclop
 func addSenderSDP(
-	mediaSection mediaSection,
-	isPlanB bool,
+	transceiver *RTPTransceiver,
 	media *sdp.MediaDescription,
 ) {
-	for _, mt := range mediaSection.transceivers {
-		sender := mt.Sender()
-		if sender == nil {
-			continue
+	sender := transceiver.Sender()
+	if sender == nil {
+		return
+	}
+
+	track := sender.Track()
+	if track == nil {
+		return
+	}
+
+	sendParameters := sender.GetParameters()
+	for _, encoding := range sendParameters.Encodings {
+		if encoding.RTX.SSRC != 0 {
+			media = media.WithValueAttribute(
+				"ssrc-group",
+				fmt.Sprintf(
+					"%s %d %d",
+					sdp.SemanticTokenFlowIdentification,
+					encoding.SSRC,
+					encoding.RTX.SSRC,
+				),
+			)
+		}
+		if encoding.FEC.SSRC != 0 {
+			media = media.WithValueAttribute(
+				"ssrc-group",
+				fmt.Sprintf(
+					"%s %d %d",
+					sdp.SemanticTokenForwardErrorCorrectionFramework,
+					encoding.SSRC,
+					encoding.FEC.SSRC,
+				),
+			)
 		}
 
-		track := sender.Track()
-		if track == nil {
-			continue
-		}
+		media = media.WithMediaSource(
+			uint32(encoding.SSRC),
+			track.StreamID(), /* cname */
+			track.StreamID(), /* streamLabel */
+			track.ID(),
+		)
 
-		sendParameters := sender.GetParameters()
-		for _, encoding := range sendParameters.Encodings {
-			if encoding.RTX.SSRC != 0 {
-				media = media.WithValueAttribute(
-					"ssrc-group",
-					fmt.Sprintf(
-						"%s %d %d",
-						sdp.SemanticTokenFlowIdentification,
-						encoding.SSRC,
-						encoding.RTX.SSRC,
-					),
-				)
-			}
-			if encoding.FEC.SSRC != 0 {
-				media = media.WithValueAttribute(
-					"ssrc-group",
-					fmt.Sprintf(
-						"%s %d %d",
-						sdp.SemanticTokenForwardErrorCorrectionFramework,
-						encoding.SSRC,
-						encoding.FEC.SSRC,
-					),
-				)
-			}
-
+		if encoding.RTX.SSRC != 0 {
 			media = media.WithMediaSource(
-				uint32(encoding.SSRC),
+				uint32(encoding.RTX.SSRC),
 				track.StreamID(), /* cname */
 				track.StreamID(), /* streamLabel */
 				track.ID(),
 			)
-
-			if !isPlanB {
-				if encoding.RTX.SSRC != 0 {
-					media = media.WithMediaSource(
-						uint32(encoding.RTX.SSRC),
-						track.StreamID(), /* cname */
-						track.StreamID(), /* streamLabel */
-						track.ID(),
-					)
-				}
-				if encoding.FEC.SSRC != 0 {
-					media = media.WithMediaSource(
-						uint32(encoding.FEC.SSRC),
-						track.StreamID(), /* cname */
-						track.StreamID(), /* streamLabel */
-						track.ID(),
-					)
-				}
-
-				media = media.WithPropertyAttribute("msid:" + track.StreamID() + " " + track.ID())
-			}
+		}
+		if encoding.FEC.SSRC != 0 {
+			media = media.WithMediaSource(
+				uint32(encoding.FEC.SSRC),
+				track.StreamID(), /* cname */
+				track.StreamID(), /* streamLabel */
+				track.ID(),
+			)
 		}
 
-		if len(sendParameters.Encodings) > 1 {
-			sendRids := make([]string, 0, len(sendParameters.Encodings))
+		media = media.WithPropertyAttribute("msid:" + track.StreamID() + " " + track.ID())
+	}
 
-			for _, encoding := range sendParameters.Encodings {
-				media.WithValueAttribute(sdpAttributeRid, encoding.RID+" send")
-				sendRids = append(sendRids, encoding.RID)
-			}
-			// Simulcast
-			media.WithValueAttribute(sdpAttributeSimulcast, "send "+strings.Join(sendRids, ";"))
+	if len(sendParameters.Encodings) > 1 {
+		sendRids := make([]string, 0, len(sendParameters.Encodings))
+
+		for _, encoding := range sendParameters.Encodings {
+			media.WithValueAttribute(sdpAttributeRid, encoding.RID+" send")
+			sendRids = append(sendRids, encoding.RID)
 		}
+		// Simulcast
+		media.WithValueAttribute(sdpAttributeSimulcast, "send "+strings.Join(sendRids, ";"))
+	}
+}
 
-		if !isPlanB {
-			break
+// hasCommonCodec checks the codecs from one offered media section.
+func hasCommonCodec(media *sdp.MediaDescription, codecs []RTPCodecParameters) bool {
+	offered, err := codecsFromMediaDescription(media)
+	if err != nil {
+		return false
+	}
+
+	offeredFMTPs := parseCodecFMTPs(offered)
+	for _, codec := range codecs {
+		if strings.EqualFold(codec.MimeType, MimeTypeRTX) {
+			continue
+		}
+		if _, match := codecParametersFuzzySearchParsed(codec, offered, offeredFMTPs); match != codecMatchNone {
+			return true
 		}
 	}
+
+	return false
 }
 
 //nolint:cyclop
 func addTransceiverSDP(
 	descr *sdp.SessionDescription,
-	isPlanB bool,
-	shouldAddCandidates bool,
 	dtlsFingerprints []DTLSFingerprint,
 	mediaEngine *MediaEngine,
 	midValue string,
 	iceParams ICEParameters,
-	candidates []ICECandidate,
 	dtlsRole sdp.ConnectionRole,
-	iceGatheringState ICEGatheringState,
 	mediaSection mediaSection,
 	ignoreRidPauseForRecv bool,
 ) (bool, error) {
@@ -558,14 +663,33 @@ func addTransceiverSDP(
 	}
 	// Use the first transceiver to generate the section attributes
 	transceiver := transceivers[0]
-	media := sdp.NewJSEPMediaDescription(transceiver.kind.String(), []string{}).
-		WithValueAttribute(sdp.AttrKeyConnectionSetup, dtlsRole.String()).
+	media := sdp.NewJSEPMediaDescription(transceiver.kind.String(), nil)
+	codecs := transceiver.getCodecs()
+	if mediaSection.remoteOffer != nil && !hasCommonCodec(mediaSection.remoteOffer, codecs) {
+		codecs = nil
+	}
+	if len(codecs) == 0 {
+		// A new offer needs codecs for each sender.
+		if mediaSection.remoteOffer == nil && transceiver.Sender() != nil {
+			return false, ErrSenderWithNoCodecs
+		}
+
+		// Keep the connection line supplied by NewJSEPMediaDescription even
+		// for rejected sections, Firefox requires it.
+		// https://www.rfc-editor.org/rfc/rfc4566.html#section-5.7
+		media.MediaName.Port.Value = 0
+		media.MediaName.Formats = []string{"0"}
+		descr.WithMedia(media.WithValueAttribute(sdp.AttrKeyMID, midValue).
+			WithPropertyAttribute(RTPTransceiverDirectionInactive.String()))
+
+		return false, nil
+	}
+
+	media.WithValueAttribute(sdp.AttrKeyConnectionSetup, dtlsRole.String()).
 		WithValueAttribute(sdp.AttrKeyMID, midValue).
 		WithICECredentials(iceParams.UsernameFragment, iceParams.Password).
 		WithPropertyAttribute(sdp.AttrKeyRTCPMux).
 		WithPropertyAttribute(sdp.AttrKeyRTCPRsize)
-
-	codecs := transceiver.getCodecs()
 	for _, codec := range codecs {
 		name := strings.TrimPrefix(codec.MimeType, "audio/")
 		name = strings.TrimPrefix(name, "video/")
@@ -579,37 +703,6 @@ func addTransceiverSDP(
 			}
 		}
 	}
-	if len(codecs) == 0 {
-		// If we are sender and we have no codecs throw an error early
-		if transceiver.Sender() != nil {
-			return false, ErrSenderWithNoCodecs
-		}
-
-		// Explicitly reject track if we don't have the codec
-		// We need to include connection information even if we're rejecting a track, otherwise Firefox will fail to
-		// parse the SDP with an error like:
-		// SIPCC Failed to parse SDP: SDP Parse Error on line 50:  c= connection line not specified for every media level,
-		// validation failed.
-		// In addition this makes our SDP compliant with RFC 4566 Section 5.7:
-		// https://datatracker.ietf.org/doc/html/rfc4566#section-5.7
-		descr.WithMedia(&sdp.MediaDescription{
-			MediaName: sdp.MediaName{
-				Media:   transceiver.kind.String(),
-				Port:    sdp.RangedPort{Value: 0},
-				Protos:  []string{"UDP", "TLS", "RTP", "SAVPF"},
-				Formats: []string{"0"},
-			},
-			ConnectionInformation: &sdp.ConnectionInformation{
-				NetworkType: "IN",
-				AddressType: "IP4",
-				Address: &sdp.Address{
-					Address: "0.0.0.0",
-				},
-			},
-		})
-
-		return false, nil
-	}
 
 	directions := []RTPTransceiverDirection{}
 	if transceiver.Sender() != nil {
@@ -622,7 +715,8 @@ func addTransceiverSDP(
 	parameters := mediaEngine.getRTPParametersByKind(transceiver.kind, directions)
 	for _, rtpExtension := range parameters.HeaderExtensions {
 		if mediaSection.matchExtensions != nil {
-			if _, enabled := mediaSection.matchExtensions[rtpExtension.URI]; !enabled {
+			// An answer may only echo the extension with the ID the remote media section offered.
+			if id, enabled := mediaSection.matchExtensions[rtpExtension.URI]; !enabled || id != rtpExtension.ID {
 				continue
 			}
 		}
@@ -652,18 +746,12 @@ func addTransceiverSDP(
 		media = media.WithPropertyAttribute(sdp.AttrKeyCryptex)
 	}
 
-	addSenderSDP(mediaSection, isPlanB, media)
+	addSenderSDP(transceiver, media)
 
 	media = media.WithPropertyAttribute(transceiver.Direction().String())
 
 	for _, fingerprint := range dtlsFingerprints {
 		media = media.WithFingerprint(fingerprint.Algorithm, strings.ToUpper(fingerprint.Value))
-	}
-
-	if shouldAddCandidates {
-		if err := addCandidatesToMediaDescriptions(candidates, media, iceGatheringState); err != nil {
-			return false, err
-		}
 	}
 
 	descr.WithMedia(media)
@@ -673,11 +761,13 @@ func addTransceiverSDP(
 
 type simulcastRid struct {
 	id        string
+	direction string
 	attrValue string
 	paused    bool
 }
 
 type mediaSection struct {
+	remoteOffer     *sdp.MediaDescription
 	id              string
 	transceivers    []*RTPTransceiver
 	data            bool
@@ -687,17 +777,27 @@ type mediaSection struct {
 	cryptex         bool
 }
 
-func bundleMatchFromRemote(matchBundleGroup *string) func(mid string) bool {
-	if matchBundleGroup == nil {
-		return func(string) bool {
-			return true
+func isRejectedMediaSection(media *sdp.MediaDescription) bool {
+	if media == nil {
+		return false
+	}
+	_, bundleOnly := media.Attribute("bundle-only")
+
+	return media.MediaName.Port.Value == 0 && !bundleOnly
+}
+
+func rejectedMediaDescription(previous *sdp.MediaDescription) *sdp.MediaDescription {
+	media := sdp.NewJSEPMediaDescription(previous.MediaName.Media, nil)
+	media.MediaName = previous.MediaName
+	for _, attribute := range previous.Attributes {
+		switch attribute.Key {
+		case "rtpmap", "fmtp", "rtcp-fb":
+			media.Attributes = append(media.Attributes, attribute)
 		}
 	}
-	bundleTags := strings.Split(*matchBundleGroup, " ")
 
-	return func(midValue string) bool {
-		return slices.Contains(bundleTags, midValue)
-	}
+	return media.WithValueAttribute(sdp.AttrKeyMID, getMidValue(previous)).
+		WithPropertyAttribute(RTPTransceiverDirectionInactive.String())
 }
 
 // populateSDP serializes a PeerConnections state into an SDP.
@@ -705,7 +805,7 @@ func bundleMatchFromRemote(matchBundleGroup *string) func(mid string) bool {
 //nolint:cyclop
 func populateSDP(
 	descr *sdp.SessionDescription,
-	isPlanB bool,
+	isOffer bool,
 	dtlsFingerprints []DTLSFingerprint,
 	mediaDescriptionFingerprint bool,
 	isICELite bool,
@@ -716,7 +816,7 @@ func populateSDP(
 	iceParams ICEParameters,
 	mediaSections []mediaSection,
 	iceGatheringState ICEGatheringState,
-	matchBundleGroup *string,
+	matchedDescription *sdp.SessionDescription,
 	sctpMaxMessageSize uint32,
 	ignoreRidPauseForRecv bool,
 	cryptexAtSessionLevel bool,
@@ -728,53 +828,50 @@ func populateSDP(
 		mediaDtlsFingerprints = dtlsFingerprints
 	}
 
-	bundleValue := "BUNDLE"
-	bundleCount := 0
-
-	bundleMatch := bundleMatchFromRemote(matchBundleGroup)
-	appendBundle := func(midValue string) {
-		bundleValue += " " + midValue
-		bundleCount++
+	var bundleMids, matchedMids []string
+	var matchedMedia map[string]*sdp.MediaDescription
+	if matchedDescription != nil {
+		matchedMids = bundleGroupMids(matchedDescription)
+		matchedMedia = make(map[string]*sdp.MediaDescription, len(matchedDescription.MediaDescriptions))
+		for _, media := range matchedDescription.MediaDescriptions {
+			matchedMedia[getMidValue(media)] = media
+		}
 	}
 
 	haveActiveRTPMedia := false
 
-	for i, section := range mediaSections {
+	for _, section := range mediaSections {
 		if section.data && len(section.transceivers) != 0 {
 			return nil, errSDPMediaSectionMediaDataChanInvalid
-		} else if !isPlanB && len(section.transceivers) > 1 {
+		} else if len(section.transceivers) > 1 {
 			return nil, errSDPMediaSectionMultipleTrackInvalid
 		}
 
+		if previous := matchedMedia[section.id]; isRejectedMediaSection(previous) && (!isOffer || !section.data) {
+			descr.WithMedia(rejectedMediaDescription(previous))
+
+			continue
+		}
+
 		shouldAddID := true
-		shouldAddCandidates := i == 0
 		if section.data {
-			if err = addDataMediaSection(
+			addDataMediaSection(
 				descr,
-				shouldAddCandidates,
 				mediaDtlsFingerprints,
 				section.id,
 				iceParams,
-				candidates,
 				connectionRole,
-				iceGatheringState,
 				sctpMaxMessageSize,
 				section.sctpInit,
-			); err != nil {
-				return nil, err
-			}
+			)
 		} else {
 			shouldAddID, err = addTransceiverSDP(
 				descr,
-				isPlanB,
-				shouldAddCandidates,
 				mediaDtlsFingerprints,
 				mediaEngine,
 				section.id,
 				iceParams,
-				candidates,
 				connectionRole,
-				iceGatheringState,
 				section,
 				ignoreRidPauseForRecv,
 			)
@@ -783,21 +880,17 @@ func populateSDP(
 			}
 		}
 
-		if shouldAddID {
-			if bundleMatch(section.id) {
-				appendBundle(section.id)
-			} else {
-				descr.MediaDescriptions[len(descr.MediaDescriptions)-1].MediaName.Port = sdp.RangedPort{Value: 0}
-			}
+		md := descr.MediaDescriptions[len(descr.MediaDescriptions)-1]
+		if !isOffer && matchedDescription != nil && !slices.Contains(matchedMids, section.id) {
+			md.MediaName.Port.Value = 0
+		} else if shouldAddID {
+			bundleMids = append(bundleMids, section.id)
 		}
 
 		// Determine if we have any active RTP m-lines.
 		// We only add session-level Cryptex if there is at least one RTP m-line with a non-zero port.
-		if !section.data {
-			md := descr.MediaDescriptions[len(descr.MediaDescriptions)-1]
-			if md.MediaName.Port.Value != 0 && md.MediaName.Media != mediaSectionApplication {
-				haveActiveRTPMedia = true
-			}
+		if md.MediaName.Port.Value != 0 && md.MediaName.Media != mediaSectionApplication {
+			haveActiveRTPMedia = true
 		}
 	}
 
@@ -820,58 +913,42 @@ func populateSDP(
 		descr = descr.WithPropertyAttribute(sdp.AttrKeyCryptex)
 	}
 
-	if bundleCount > 0 {
-		descr = descr.WithValueAttribute(sdp.AttrKeyGroup, bundleValue)
+	if matchedDescription != nil {
+		bundleMids = orderBundleMids(bundleMids, matchedMids)
+	}
+	if len(bundleMids) > 0 {
+		descr = descr.WithValueAttribute(sdp.AttrKeyGroup, "BUNDLE "+strings.Join(bundleMids, " "))
+	}
+
+	if err = populateSDPCandidates(descr, candidates, iceGatheringState, isOffer && matchedDescription == nil); err != nil {
+		return nil, err
 	}
 
 	return descr, nil
 }
 
+// orderBundleMids preserves the negotiated order of retained MIDs and appends new ones.
+func orderBundleMids(bundleMids, matchedMids []string) []string {
+	matchedMids = slices.DeleteFunc(matchedMids, func(mid string) bool {
+		return !slices.Contains(bundleMids, mid)
+	})
+	for _, mid := range bundleMids {
+		if !slices.Contains(matchedMids, mid) {
+			matchedMids = append(matchedMids, mid)
+		}
+	}
+
+	return matchedMids
+}
+
 func getMidValue(media *sdp.MediaDescription) string {
 	for _, attr := range media.Attributes {
-		if attr.Key == "mid" {
+		if attr.Key == sdp.AttrKeyMID {
 			return attr.Value
 		}
 	}
 
 	return ""
-}
-
-// SessionDescription contains a MediaSection with Multiple SSRCs, it is Plan-B.
-func descriptionIsPlanB(desc *SessionDescription, log logging.LeveledLogger) bool {
-	if desc == nil || desc.parsed == nil {
-		return false
-	}
-
-	// Store all MIDs that already contain a track
-	midWithTrack := map[string]bool{}
-
-	for _, trackDetail := range trackDetailsFromSDP(log, desc.parsed) {
-		if _, ok := midWithTrack[trackDetail.mid]; ok {
-			return true
-		}
-		midWithTrack[trackDetail.mid] = true
-	}
-
-	return false
-}
-
-// SessionDescription contains a MediaSection with name `audio`, `video` or `data`
-// If only one SSRC is set we can't know if it is Plan-B or Unified. If users have
-// set fallback mode assume it is Plan-B.
-func descriptionPossiblyPlanB(desc *SessionDescription) bool {
-	if desc == nil || desc.parsed == nil {
-		return false
-	}
-
-	detectionRegex := regexp.MustCompile(`(?i)^(audio|video|data)$`)
-	for _, media := range desc.parsed.MediaDescriptions {
-		if len(detectionRegex.FindStringSubmatch(getMidValue(media))) == 2 {
-			return true
-		}
-	}
-
-	return false
 }
 
 // getPeerDirection resolves media direction according to
@@ -919,7 +996,7 @@ func extractFingerprint(desc *sdp.SessionDescription) (string, string, error) { 
 		if bundleID != "" {
 			// Locate the fingerprint of the bundled media section
 			for _, mediaDescr := range desc.MediaDescriptions {
-				if mid, haveMid := mediaDescr.Attribute("mid"); haveMid {
+				if mid, haveMid := mediaDescr.Attribute(sdp.AttrKeyMID); haveMid {
 					if mid == bundleID && fingerprint == "" {
 						if mediaFingerprint, haveFingerprint := mediaDescr.Attribute("fingerprint"); haveFingerprint {
 							fingerprint = mediaFingerprint
@@ -1132,12 +1209,19 @@ func codecsFromMediaDescription(mediaDescr *sdp.MediaDescription) (out []RTPCode
 		MediaDescriptions: []*sdp.MediaDescription{mediaDescr},
 	}
 	codecMap := s.GetCodecMap()
+	seenPayloadTypes := map[uint8]struct{}{}
 
 	for _, payloadStr := range mediaDescr.MediaName.Formats {
 		payloadType, err := strconv.ParseUint(payloadStr, 10, 8)
 		if err != nil {
 			return nil, err
 		}
+
+		// A payload type identifies a single codec no matter how often the m= line repeats it.
+		if _, ok := seenPayloadTypes[uint8(payloadType)]; ok {
+			continue
+		}
+		seenPayloadTypes[uint8(payloadType)] = struct{}{}
 
 		codec, ok := codecMap[uint8(payloadType)]
 		if !ok {
@@ -1148,10 +1232,14 @@ func codecsFromMediaDescription(mediaDescr *sdp.MediaDescription) (out []RTPCode
 			return nil, fmt.Errorf("%w: payload type %d", errSDPPayloadTypeNotFound, payloadType)
 		}
 
+		mimeType := mediaDescr.MediaName.Media + "/" + codec.Name
+
 		channels := uint16(0)
 		val, err := strconv.ParseUint(codec.EncodingParameters, 10, 16)
 		if err == nil {
 			channels = uint16(val)
+		} else if codec.EncodingParameters == "" {
+			channels = fmtp.DefaultChannels(mimeType)
 		}
 
 		feedback := []RTCPFeedback{}
@@ -1167,8 +1255,8 @@ func codecsFromMediaDescription(mediaDescr *sdp.MediaDescription) (out []RTPCode
 
 		out = append(out, RTPCodecParameters{
 			RTPCodecCapability: RTPCodecCapability{
-				mediaDescr.MediaName.Media + "/" + codec.Name,
-				codec.ClockRate,
+				mimeType,
+				fmtp.ClockRateOrDefault(mimeType, codec.ClockRate),
 				channels,
 				codec.Fmtp,
 				feedback,
@@ -1258,6 +1346,11 @@ func getMaxMessageSize(desc *sdp.MediaDescription) uint32 {
 }
 
 func getSctpInit(desc *sdp.MediaDescription) ([]byte, error) {
+	protos := strings.Join(desc.MediaName.Protos, "/")
+	if (protos != "UDP/DTLS/SCTP" && protos != "TCP/DTLS/SCTP") ||
+		!slices.Equal(desc.MediaName.Formats, []string{"webrtc-datachannel"}) {
+		return nil, nil
+	}
 	for _, a := range desc.Attributes {
 		if strings.TrimSpace(a.Key) == "sctp-init" {
 			decoded, err := base64.StdEncoding.DecodeString(a.Value)
@@ -1270,4 +1363,100 @@ func getSctpInit(desc *sdp.MediaDescription) ([]byte, error) {
 	}
 
 	return nil, nil
+}
+
+// remoteDTLSRestart compares the association described by an established
+// offer/answer pair with a new remote description.
+func remoteDTLSRestart(previousRemote, previousLocal, remote *SessionDescription) bool {
+	if previousRemote == nil || previousLocal == nil || remote == nil {
+		return false
+	}
+	role := dtlsRoleFromSDP(remote.parsed)
+
+	return !slices.Equal(remoteDTLSFingerprints(previousRemote.parsed), remoteDTLSFingerprints(remote.parsed)) ||
+		remoteTLSID(previousRemote.parsed) != remoteTLSID(remote.parsed) ||
+		(role != DTLSRoleAuto && role != negotiatedDTLSRole(previousRemote, previousLocal))
+}
+
+func negotiatedDTLSRole(local, remote *SessionDescription) DTLSRole {
+	role := dtlsRoleFromSDP(local.parsed)
+	if role == DTLSRoleAuto {
+		role = oppositeDTLSRole(dtlsRoleFromSDP(remote.parsed))
+	}
+
+	return role
+}
+
+func oppositeDTLSRole(role DTLSRole) DTLSRole {
+	switch role {
+	case DTLSRoleClient:
+		return DTLSRoleServer
+	case DTLSRoleServer:
+		return DTLSRoleClient
+	default:
+		return DTLSRoleAuto
+	}
+}
+
+func remoteTLSID(desc *sdp.SessionDescription) string {
+	if values := transportAttributes(desc, "tls-id"); len(values) != 0 {
+		return values[0]
+	}
+
+	return ""
+}
+
+func addTLSID(desc *sdp.SessionDescription, id string) {
+	if id == "" {
+		return
+	}
+	// https://www.rfc-editor.org/rfc/rfc9429.html#section-5.2.1
+	group, _ := desc.Attribute(sdp.AttrKeyGroup)
+	bundle := strings.Fields(group)
+	for _, media := range desc.MediaDescriptions {
+		if len(bundle) > 1 && bundle[0] == "BUNDLE" && slices.Contains(bundle[2:], getMidValue(media)) {
+			continue
+		}
+		media.WithValueAttribute("tls-id", id)
+	}
+}
+
+// transportAttributes selects the bundled transport or the first media section.
+func transportAttributes(desc *sdp.SessionDescription, key string) []string {
+	values := func(attributes []sdp.Attribute) []string {
+		var result []string
+		for _, attribute := range attributes {
+			if attribute.Key == key && attribute.Value != "" {
+				result = append(result, attribute.Value)
+			}
+		}
+
+		return result
+	}
+	if key == "fingerprint" {
+		if result := values(desc.Attributes); len(result) != 0 {
+			return result
+		}
+	}
+	bundleID := extractBundleID(desc)
+	for _, media := range desc.MediaDescriptions {
+		if bundleID != "" && getMidValue(media) != bundleID {
+			continue
+		}
+		if result := values(media.Attributes); len(result) != 0 {
+			return result
+		}
+	}
+
+	return nil
+}
+
+func remoteDTLSFingerprints(desc *sdp.SessionDescription) []string {
+	values := transportAttributes(desc, "fingerprint")
+	for i, value := range values {
+		values[i] = strings.ToLower(strings.Join(strings.Fields(value), " "))
+	}
+	slices.Sort(values)
+
+	return slices.Compact(values)
 }

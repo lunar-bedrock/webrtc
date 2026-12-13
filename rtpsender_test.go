@@ -15,7 +15,7 @@ import (
 
 	"github.com/pion/interceptor"
 	"github.com/pion/transport/v5/test"
-	"github.com/pion/webrtc/v4/pkg/media"
+	"github.com/pion/webrtc/v5/pkg/media"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -199,12 +199,14 @@ func Test_RTPSender_ReplaceTrack_InvalidTrackKindChange(t *testing.T) {
 	rtpSender, err := sender.AddTrack(trackA)
 	assert.NoError(t, err)
 
-	assert.NoError(t, signalPair(sender, receiver))
-
 	seenPacket, seenPacketCancel := context.WithCancel(context.Background())
-	receiver.OnTrack(func(_ *TrackRemote, _ *RTPReceiver) {
+	receiver.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
+		_, _, readErr := track.ReadRTP()
+		assert.NoError(t, readErr)
 		seenPacketCancel()
 	})
+
+	assert.NoError(t, signalPair(sender, receiver))
 
 	func() {
 		for range time.Tick(time.Millisecond * 20) {
@@ -244,12 +246,14 @@ func Test_RTPSender_ReplaceTrack_InvalidCodecChange(t *testing.T) {
 	err = rtpSender.rtpTransceiver.SetCodecPreferences([]RTPCodecParameters{{RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeVP8}, PayloadType: 96}})
 	assert.NoError(t, err)
 
-	assert.NoError(t, signalPair(sender, receiver))
-
 	seenPacket, seenPacketCancel := context.WithCancel(context.Background())
-	receiver.OnTrack(func(_ *TrackRemote, _ *RTPReceiver) {
+	receiver.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
+		_, _, readErr := track.ReadRTP()
+		assert.NoError(t, readErr)
 		seenPacketCancel()
 	})
+
+	assert.NoError(t, signalPair(sender, receiver))
 
 	func() {
 		for range time.Tick(time.Millisecond * 20) {

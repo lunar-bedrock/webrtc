@@ -8,14 +8,13 @@ package webrtc
 import (
 	"bufio"
 	"context"
-	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/pion/dtls/v3"
 	"github.com/pion/sctp"
 	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
@@ -25,14 +24,11 @@ import (
 func TestGenerateDataChannelID(t *testing.T) {
 	sctpTransportWithChannels := func(ids []uint16) *SCTPTransport {
 		ret := &SCTPTransport{
-			dataChannels:       []*DataChannel{},
-			dataChannelIDsUsed: make(map[uint16]struct{}),
+			dataChannelIDsUsed: make(map[uint16]dataChannelStreamOwner),
 		}
 
-		for i := range ids {
-			id := ids[i]
-			ret.dataChannels = append(ret.dataChannels, &DataChannel{id: &id})
-			ret.dataChannelIDsUsed[id] = struct{}{}
+		for _, id := range ids {
+			ret.dataChannelIDsUsed[id] = dataChannelStreamOwner{}
 		}
 
 		return ret
@@ -55,11 +51,9 @@ func TestGenerateDataChannelID(t *testing.T) {
 		{DTLSRoleServer, sctpTransportWithChannels([]uint16{1, 5}), 3},
 	}
 	for _, testCase := range testCases {
-		idPtr := new(uint16)
-		err := testCase.s.generateAndSetDataChannelID(testCase.role, &idPtr)
+		id, err := testCase.s.nextDataChannelID(testCase.role)
 		assert.NoError(t, err, "failed to generate data channel id")
-		assert.Equal(t, testCase.result, *idPtr)
-		assert.Contains(t, testCase.s.dataChannelIDsUsed, *idPtr, "expected new id to be added to the map")
+		assert.Equal(t, testCase.result, id)
 	}
 }
 
@@ -115,6 +109,8 @@ func newSCTPTestDTLSPair(t *testing.T) (*testORTCStack, *testORTCStack) {
 }
 
 func TestSCTPTransportStartContextInterrupted(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
 	for _, name := range []string{"cancel", "deadline"} {
 		t.Run(name, func(t *testing.T) {
 			stackA, stackB := newSCTPTestDTLSPair(t)
@@ -124,6 +120,14 @@ func TestSCTPTransportStartContextInterrupted(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
+
+			dtlsClosed, dtlsClosedCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer dtlsClosedCancel()
+			stackA.dtls.OnStateChange(func(state DTLSTransportState) {
+				if state == DTLSTransportStateClosed {
+					dtlsClosedCancel()
+				}
+			})
 
 			started := make(chan error, 1)
 			go func() {
@@ -146,11 +150,10 @@ func TestSCTPTransportStartContextInterrupted(t *testing.T) {
 				require.FailNow(t, "SCTP handshake did not stop when its context ended")
 			}
 			// Cancellation closes DTLS before any test cleanup runs.
-			require.Eventually(t, func() bool {
-				_, writeErr := stackA.dtls.conn.Write(nil)
-
-				return errors.Is(writeErr, dtls.ErrConnClosed)
-			}, 5*time.Second, time.Millisecond)
+			<-dtlsClosed.Done()
+			require.ErrorIs(t, dtlsClosed.Err(), context.Canceled)
+			_, err = stackA.dtls.conn.Write(nil)
+			require.ErrorIs(t, err, io.ErrClosedPipe)
 			assert.Nil(t, stackA.sctp.association())
 			assert.Equal(t, SCTPTransportStateClosed, stackA.sctp.State())
 		})
@@ -231,7 +234,6 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 		{
 			name: "BlockWrite",
 			configure: func(se *SettingEngine) {
-				se.detach.DataChannels = true
 				se.dataChannelBlockWrite = true
 			},
 			wantExtra: 1,
@@ -269,7 +271,6 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 			configure: func(se *SettingEngine) {
 				se.sctp.maxReceiveBufferSize = 1024
 				se.sctp.enableZeroChecksum = true
-				se.detach.DataChannels = true
 				se.dataChannelBlockWrite = true
 				se.sctp.rtoMax = time.Second
 				se.sctp.minCwnd = 11
@@ -615,41 +616,4 @@ func TestMaxMessageSizeSignaling(t *testing.T) {
 
 		closePairNow(t, offerPeerConnection, answerPeerConnection)
 	})
-}
-
-// On a quiet association, small messages sent while corked arrive only after Uncork, each as its own message.
-func TestSCTPTransportCork(t *testing.T) {
-	lim := test.TimeOut(time.Second * 10)
-	defer lim.Stop()
-
-	offer, answer, err := newPair()
-	require.NoError(t, err)
-	defer closePairNow(t, offer, answer)
-
-	received := make(chan string, 3)
-	answer.OnDataChannel(func(d *DataChannel) {
-		d.OnMessage(func(msg DataChannelMessage) { received <- string(msg.Data) })
-	})
-	dc, err := offer.CreateDataChannel("cork", nil)
-	require.NoError(t, err)
-	opened := make(chan struct{})
-	dc.OnOpen(func() { close(opened) })
-	require.NoError(t, signalPair(offer, answer))
-	<-opened
-	// Any other writer wake-up sends held DATA too, so start once the open's delayed SACK (200 ms) is sent.
-	time.Sleep(300 * time.Millisecond)
-
-	offer.SCTP().Cork()
-	for _, msg := range []string{"a", "bb", "ccc"} {
-		require.NoError(t, dc.SendText(msg))
-	}
-	select {
-	case msg := <-received:
-		require.Failf(t, "corked message delivered", "%q", msg)
-	case <-time.After(100 * time.Millisecond):
-	}
-	offer.SCTP().Uncork()
-	for _, want := range []string{"a", "bb", "ccc"} {
-		require.Equal(t, want, <-received)
-	}
 }
