@@ -740,6 +740,17 @@ func TestDTLSTransport_toDTLSServerOptions_IncludesOptionalOptions(t *testing.T)
 	}
 }
 
+func TestDataOnlyDTLSTransport(t *testing.T) {
+	api := NewAPI()
+	data, err := api.NewDataOnlyDTLSTransport(nil, nil)
+	require.NoError(t, err)
+	media, err := api.NewDTLSTransport(nil, nil)
+	require.NoError(t, err)
+	require.ErrorIs(t, data.wantSRTP(), ErrNoSRTPProtectionProfile)
+	require.NoError(t, media.wantSRTP())
+	assert.Len(t, data.toDTLSServerOptions(nil), len(media.toDTLSServerOptions(nil))+1)
+}
+
 func TestSRTPProtectionProfileFromDTLS(t *testing.T) {
 	tests := []struct {
 		name    string

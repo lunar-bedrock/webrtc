@@ -68,6 +68,7 @@ type DTLSTransport struct {
 	srtpEndpoint, srtcpEndpoint *netconn.Conn
 	simulcastStreams            []simulcastStreamPair
 	srtpReady                   chan struct{}
+	dataOnly                    bool
 	srtpWanted                  bool // media was negotiated, guarded by lock
 	srtpCanStart                bool // DTLS is connected, guarded by lock
 
@@ -114,6 +115,17 @@ func wakeSRTPReadersOnEOF(stream *srtp.ReadStreamSRTP, err error) {
 		// wakes readers still blocked on it.
 		_ = stream.SetReadDeadline(time.Now())
 	}
+}
+
+// NewDataOnlyDTLSTransport accepts peers without SRTP and cannot carry media.
+func (api *API) NewDataOnlyDTLSTransport(transport *ICETransport, certificates []Certificate) (*DTLSTransport, error) {
+	t, err := api.NewDTLSTransport(transport, certificates)
+	if err != nil {
+		return nil, err
+	}
+	t.dataOnly = true
+
+	return t, nil
 }
 
 // NewDTLSTransport creates a new DTLSTransport.
@@ -256,6 +268,9 @@ func (t *DTLSTransport) GetRemoteCertificate() []byte {
 func (t *DTLSTransport) wantSRTP() error {
 	t.lock.Lock()
 	defer t.lock.Unlock()
+	if t.dataOnly {
+		return ErrNoSRTPProtectionProfile
+	}
 	if t.srtpWanted {
 		return nil
 	}
@@ -654,7 +669,7 @@ func (t *DTLSTransport) connectDTLS(
 }
 
 func (t *DTLSTransport) toDTLSServerOptions(sharedOpts []dtls.Option) []dtls.ServerOption {
-	serverOpts := make([]dtls.ServerOption, 0, len(sharedOpts)+5)
+	serverOpts := make([]dtls.ServerOption, 0, len(sharedOpts)+6)
 	for _, opt := range sharedOpts {
 		serverOpts = append(serverOpts, opt)
 	}
@@ -677,6 +692,10 @@ func (t *DTLSTransport) toDTLSServerOptions(sharedOpts []dtls.Option) []dtls.Ser
 		dtls.WithClientCAs(t.api.settingEngine.dtls.clientCAs),
 		dtls.WithInsecureSkipVerifyHello(skipHelloVerify),
 	)
+
+	if t.dataOnly {
+		serverOpts = append(serverOpts, dtls.WithOptionalSRTP())
+	}
 
 	if t.api.settingEngine.dtls.serverHelloMessageHook != nil {
 		serverOpts = append(
@@ -712,7 +731,7 @@ func (t *DTLSTransport) toDTLSClientOptions(sharedOpts []dtls.Option) []dtls.Cli
 }
 
 func (t *DTLSTransport) completeStart(dtlsConn *dtls.DetachedConn) error {
-	srtpProtectionProfile, err := srtpProtectionProfileFromDTLSConn(dtlsConn)
+	srtpProtectionProfile, err := t.srtpProtectionProfileFromDTLSConn(dtlsConn)
 
 	t.lock.Lock()
 	if t.state != DTLSTransportStateConnecting {
@@ -738,7 +757,9 @@ func (t *DTLSTransport) completeStart(dtlsConn *dtls.DetachedConn) error {
 		return err
 	}
 	t.srtpProtectionProfile = srtpProtectionProfile
-	t.srtpCipher = srtpProtectionProfile.String()
+	if srtpProtectionProfile != 0 {
+		t.srtpCipher = srtpProtectionProfile.String()
+	}
 	// Start media sessions only when needed, and refresh their keys on DTLS restart.
 	t.srtpCanStart = true
 	if t.srtpWanted {
@@ -799,9 +820,13 @@ func (t *DTLSTransport) failStart(err error) error {
 	return err
 }
 
-func srtpProtectionProfileFromDTLSConn(dtlsConn *dtls.DetachedConn) (srtp.ProtectionProfile, error) {
+func (t *DTLSTransport) srtpProtectionProfileFromDTLSConn(dtlsConn *dtls.DetachedConn) (srtp.ProtectionProfile, error) {
 	srtpProfile, ok := dtlsConn.SelectedSRTPProtectionProfile()
 	if !ok {
+		if t.dataOnly {
+			return 0, nil
+		}
+
 		return 0, ErrNoSRTPProtectionProfile
 	}
 
