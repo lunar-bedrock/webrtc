@@ -617,3 +617,40 @@ func TestMaxMessageSizeSignaling(t *testing.T) {
 		closePairNow(t, offerPeerConnection, answerPeerConnection)
 	})
 }
+
+// On a quiet association, small messages sent while corked arrive only after Uncork, each as its own message.
+func TestSCTPTransportCork(t *testing.T) {
+	lim := test.TimeOut(time.Second * 10)
+	defer lim.Stop()
+
+	offer, answer, err := newPair()
+	require.NoError(t, err)
+	defer closePairNow(t, offer, answer)
+
+	received := make(chan string, 3)
+	answer.OnDataChannel(func(d *DataChannel) {
+		d.OnMessage(func(msg DataChannelMessage) { received <- string(msg.Data) })
+	})
+	dc, err := offer.CreateDataChannel("cork", nil)
+	require.NoError(t, err)
+	opened := make(chan struct{})
+	dc.OnOpen(func() { close(opened) })
+	require.NoError(t, signalPair(offer, answer))
+	<-opened
+	// Any other writer wake-up sends held DATA too, so start once the open's delayed SACK (200 ms) is sent.
+	time.Sleep(300 * time.Millisecond)
+
+	offer.SCTP().Cork()
+	for _, msg := range []string{"a", "bb", "ccc"} {
+		require.NoError(t, dc.SendText(msg))
+	}
+	select {
+	case msg := <-received:
+		require.Failf(t, "corked message delivered", "%q", msg)
+	case <-time.After(100 * time.Millisecond):
+	}
+	offer.SCTP().Uncork()
+	for _, want := range []string{"a", "bb", "ccc"} {
+		require.Equal(t, want, <-received)
+	}
+}
