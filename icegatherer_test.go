@@ -1357,6 +1357,27 @@ func TestICEGatherer_UseCandidateCheckPriority(t *testing.T) {
 	assert.True(t, enabled.Bool())
 }
 
+func TestICEGatherer_CheckInterval(t *testing.T) {
+	const interval = 70 * time.Millisecond
+
+	se := SettingEngine{}
+	se.SetICECheckInterval(interval)
+
+	gatherer, err := NewAPI(WithSettingEngine(se)).NewICEGatherer(ICEGatherOptions{})
+	require.NoError(t, err)
+	defer func() {
+		assert.NoError(t, gatherer.Close())
+	}()
+
+	require.NoError(t, gatherer.createAgent())
+	agent := gatherer.getAgent()
+	require.NotNil(t, agent)
+
+	got := reflect.ValueOf(agent).Elem().FieldByName("checkInterval")
+	require.True(t, got.IsValid())
+	assert.Equal(t, int64(interval), got.Int())
+}
+
 func TestICEGatherer_HostAcceptanceMinWait(t *testing.T) {
 	lim := test.TimeOut(time.Second * 20)
 	defer lim.Stop()

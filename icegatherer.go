@@ -299,6 +299,10 @@ func (g *ICEGatherer) miscOptions() []ice.AgentOption {
 		opts = append(opts, ice.WithDisableActiveTCP())
 	}
 
+	if g.api.settingEngine.timeout.ICECheckInterval != nil {
+		opts = append(opts, ice.WithCheckInterval(*g.api.settingEngine.timeout.ICECheckInterval))
+	}
+
 	if g.api.settingEngine.iceMaxBindingRequests != nil {
 		opts = append(opts, ice.WithMaxBindingRequests(*g.api.settingEngine.iceMaxBindingRequests))
 	}
