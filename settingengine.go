@@ -46,6 +46,7 @@ type SettingEngine struct {
 		ICEPrflxAcceptanceMinWait *time.Duration
 		ICERelayAcceptanceMinWait *time.Duration
 		ICESTUNGatherTimeout      *time.Duration
+		ICECheckInterval          *time.Duration
 	}
 	renomination renominationSettings
 	candidates   struct {
@@ -250,6 +251,22 @@ func (e *SettingEngine) SetICETimeouts(disconnectedTimeout, failedTimeout, keepA
 	e.timeout.ICEDisconnectedTimeout = &disconnectedTimeout
 	e.timeout.ICEFailedTimeout = &failedTimeout
 	e.timeout.ICEKeepaliveInterval = &keepAliveInterval
+}
+
+// SetICECheckInterval sets how often ICE checks candidate pairs while connecting.
+// Negative values restore the 200 ms default. Zero uses the other ICE timers.
+// Positive values have a 1 ms minimum. Shorter intervals exhaust SetICEMaxBindingRequests sooner.
+func (e *SettingEngine) SetICECheckInterval(interval time.Duration) {
+	if interval < 0 {
+		e.timeout.ICECheckInterval = nil
+
+		return
+	}
+	if interval > 0 {
+		interval = max(interval, time.Millisecond)
+	}
+
+	e.timeout.ICECheckInterval = &interval
 }
 
 // SetHostAcceptanceMinWait sets the ICEHostAcceptanceMinWait.

@@ -8,6 +8,7 @@ package webrtc
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"reflect"
 	"strings"
@@ -1355,6 +1356,50 @@ func TestICEGatherer_UseCandidateCheckPriority(t *testing.T) {
 	enabled := reflect.ValueOf(agent).Elem().FieldByName("enableUseCandidateCheckPriority")
 	require.True(t, enabled.IsValid())
 	assert.True(t, enabled.Bool())
+}
+
+func TestICEGatherer_CheckInterval(t *testing.T) {
+	const (
+		defaultInterval = 200 * time.Millisecond
+		customInterval  = 70 * time.Millisecond
+	)
+
+	tests := []struct {
+		name      string
+		intervals []time.Duration
+		want      time.Duration
+	}{
+		{"default", nil, defaultInterval},
+		{"custom", []time.Duration{customInterval}, customInterval},
+		{"zero", []time.Duration{0}, 0},
+		{"negative resets to default", []time.Duration{customInterval, -time.Millisecond}, defaultInterval},
+		{"minimum duration", []time.Duration{math.MinInt64}, defaultInterval},
+		{"sub-millisecond", []time.Duration{time.Nanosecond}, time.Millisecond},
+		{"maximum duration", []time.Duration{math.MaxInt64}, math.MaxInt64},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			se := SettingEngine{}
+			for _, interval := range tt.intervals {
+				se.SetICECheckInterval(interval)
+			}
+
+			gatherer, err := NewAPI(WithSettingEngine(se)).NewICEGatherer(ICEGatherOptions{})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				assert.NoError(t, gatherer.Close())
+			})
+
+			require.NoError(t, gatherer.createAgent())
+			agent := gatherer.getAgent()
+			require.NotNil(t, agent)
+
+			got := reflect.ValueOf(agent).Elem().FieldByName("checkInterval")
+			require.True(t, got.IsValid())
+			assert.Equal(t, int64(tt.want), got.Int())
+		})
+	}
 }
 
 func TestICEGatherer_HostAcceptanceMinWait(t *testing.T) {
