@@ -254,9 +254,18 @@ func (e *SettingEngine) SetICETimeouts(disconnectedTimeout, failedTimeout, keepA
 }
 
 // SetICECheckInterval sets how often ICE checks candidate pairs while connecting.
-// The default is 200 milliseconds. Each check counts towards SetICEMaxBindingRequests, so a
-// shorter interval also gives up on an unanswered pair sooner unless that limit is raised.
+// Negative values restore the 200 ms default. Zero uses the other ICE timers.
+// Positive values have a 1 ms minimum. Shorter intervals exhaust SetICEMaxBindingRequests sooner.
 func (e *SettingEngine) SetICECheckInterval(interval time.Duration) {
+	if interval < 0 {
+		e.timeout.ICECheckInterval = nil
+
+		return
+	}
+	if interval > 0 {
+		interval = max(interval, time.Millisecond)
+	}
+
 	e.timeout.ICECheckInterval = &interval
 }
 
