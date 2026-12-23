@@ -17,6 +17,7 @@ import (
 
 	"github.com/pion/dtls/v4"
 	"github.com/pion/transport/v5/deadline"
+	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/webrtc/v5/internal/netconn"
 )
 
@@ -175,7 +176,10 @@ func (c *Conn) processReadyEvents(conn *dtls.DetachedConn) error {
 		case dtls.DetachedWriteDatagrams:
 			err = c.writeDatagrams(event.Datagrams)
 		case dtls.DetachedApplicationData:
-			err = c.Push(event.Data)
+			// A full queue drops the record. SCTP retransmits it.
+			if err = c.Push(event.Data); errors.Is(err, packetio.ErrFull) {
+				err = nil
+			}
 		case dtls.DetachedHandshakeDone:
 			c.driveMu.Lock()
 			c.ready = true
