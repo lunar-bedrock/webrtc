@@ -8,6 +8,7 @@
 package detacheddtls
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -176,7 +177,7 @@ func (c *Conn) processReadyEvents(conn *dtls.DetachedConn) error {
 		case dtls.DetachedWriteDatagrams:
 			err = c.writeDatagrams(event.Datagrams)
 		case dtls.DetachedApplicationData:
-			// A full queue drops the record. SCTP retransmits it.
+			// Treat a full receive queue as packet loss.
 			if err = c.Push(event.Data); errors.Is(err, packetio.ErrFull) {
 				err = nil
 			}
@@ -189,11 +190,7 @@ func (c *Conn) processReadyEvents(conn *dtls.DetachedConn) error {
 			// WebRTC does not use DTLS 0rtt/early data.
 			continue
 		case dtls.DetachedClosed:
-			if event.Err == nil {
-				event.Err = io.EOF
-			}
-
-			return event.Err
+			return cmp.Or(event.Err, io.EOF)
 		}
 		if err != nil {
 			return err
