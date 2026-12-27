@@ -465,21 +465,36 @@ func (r *RTPReceiver) collectStats(collector *statsReportCollector, statsGetter 
 		collector.Collecting()
 
 		inboundID := fmt.Sprintf("inbound-rtp-%d", uint32(remoteTrack.SSRC()))
-		codecID := remoteTrack.Codec().statsID
+		codecID := ""
+		if codec := remoteTrack.Codec(); codec.MimeType != "" {
+			codecID = fmt.Sprintf("InboundCodec%d", codec.PayloadType)
+			codec.collectStats(collector, codecID, now, r.transport.statsID)
+		}
 
 		inboundStats := InboundRTPStreamStats{
+			ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+				RTPStreamStats: RTPStreamStats{
+					Timestamp:   now,
+					Type:        StatsTypeInboundRTP,
+					ID:          inboundID,
+					SSRC:        remoteTrack.SSRC(),
+					Kind:        r.kind.String(),
+					TransportID: r.transport.statsID,
+					CodecID:     codecID,
+				},
+			},
 			Rid:             remoteTrack.RID(),
 			Mid:             mid,
-			Timestamp:       now,
-			Type:            StatsTypeInboundRTP,
-			ID:              inboundID,
-			SSRC:            remoteTrack.SSRC(),
-			Kind:            r.kind.String(),
 			TrackIdentifier: remoteTrack.ID(),
-			TransportID:     r.transport.statsID,
-			CodecID:         codecID,
 		}
-		r.populateInboundStats(&inboundStats, statsGetter, remoteTrack)
+		stats := statsGetter.Get(uint32(remoteTrack.SSRC()))
+		populateInboundStats(&inboundStats, stats)
+
+		if remoteStats, ok := newRemoteOutboundRTPStreamStats(inboundStats, stats); ok {
+			inboundStats.RemoteID = remoteStats.ID
+			collector.Collecting()
+			collector.Collect(remoteStats.ID, remoteStats)
+		}
 
 		collector.Collect(inboundID, inboundStats)
 
@@ -489,12 +504,38 @@ func (r *RTPReceiver) collectStats(collector *statsReportCollector, statsGetter 
 	}
 }
 
-func (r *RTPReceiver) populateInboundStats(
-	inboundStats *InboundRTPStreamStats,
-	statsGetter stats.Getter,
-	remoteTrack *TrackRemote,
-) {
-	stats := statsGetter.Get(uint32(remoteTrack.SSRC()))
+func newRemoteOutboundRTPStreamStats(
+	inboundStats InboundRTPStreamStats, stats *stats.Stats,
+) (RemoteOutboundRTPStreamStats, bool) {
+	if stats == nil || stats.RemoteOutboundRTPStreamStats.ReportsSent == 0 {
+		return RemoteOutboundRTPStreamStats{}, false
+	}
+	remote := stats.RemoteOutboundRTPStreamStats
+
+	return RemoteOutboundRTPStreamStats{
+		SentRTPStreamStats: SentRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   inboundStats.Timestamp,
+				Type:        StatsTypeRemoteOutboundRTP,
+				ID:          fmt.Sprintf("remote-outbound-rtp-%d", uint32(inboundStats.SSRC)),
+				SSRC:        inboundStats.SSRC,
+				Kind:        inboundStats.Kind,
+				TransportID: inboundStats.TransportID,
+				CodecID:     inboundStats.CodecID,
+			},
+			PacketsSent: remote.PacketsSent,
+			BytesSent:   remote.BytesSent,
+		},
+		LocalID:                   inboundStats.ID,
+		RemoteTimestamp:           statsTimestampFrom(remote.RemoteTimeStamp),
+		ReportsSent:               remote.ReportsSent,
+		RoundTripTime:             remote.RoundTripTime.Seconds(),
+		TotalRoundTripTime:        remote.TotalRoundTripTime.Seconds(),
+		RoundTripTimeMeasurements: remote.RoundTripTimeMeasurements,
+	}, true
+}
+
+func populateInboundStats(inboundStats *InboundRTPStreamStats, stats *stats.Stats) {
 	if stats == nil {
 		return
 	}

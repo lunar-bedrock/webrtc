@@ -808,12 +808,14 @@ func TestPeerConnectionTrickle(t *testing.T) { //nolint:cyclop
 	offer, err := offerPC.CreateOffer(nil)
 	assert.NoError(t, err)
 
+	offerGatheringComplete := GatheringCompletePromise(offerPC)
 	assert.NoError(t, offerPC.SetLocalDescription(offer))
 	assert.NoError(t, answerPC.SetRemoteDescription(offer))
 
 	answer, err := answerPC.CreateAnswer(nil)
 	assert.NoError(t, err)
 
+	answerGatheringComplete := GatheringCompletePromise(answerPC)
 	assert.NoError(t, answerPC.SetLocalDescription(answer))
 	assert.NoError(t, offerPC.SetRemoteDescription(answer))
 
@@ -828,6 +830,8 @@ func TestPeerConnectionTrickle(t *testing.T) { //nolint:cyclop
 
 	<-answerPCConnected.Done()
 	<-offerPCConnected.Done()
+	<-offerGatheringComplete
+	<-answerGatheringComplete
 	closePairNow(t, offerPC, answerPC)
 }
 
@@ -1766,6 +1770,7 @@ func TestPeerConnectionNilCallback(t *testing.T) {
 
 	pc.onNegotiationNeeded()
 	pc.negotiationNeededOp()
+	require.Eventually(t, pc.isNegotiationNeeded.Load, time.Second, time.Millisecond)
 	pc.OnNegotiationNeeded(func() {
 		assert.Fail(t, "OnNegotiationNeeded called")
 	})
@@ -2683,7 +2688,7 @@ func TestNoDuplicatedAttributesInMediaDescriptions(t *testing.T) { //nolint:cycl
 
 func TestSctpSnap(t *testing.T) {
 	s := SettingEngine{}
-	s.EnableSctpSnap(true)
+	s.EnableSCTPSnap(true)
 	api := NewAPI(WithSettingEngine(s))
 
 	offer, err := api.NewPeerConnection(Configuration{})
@@ -2706,7 +2711,7 @@ func TestSctpSnap_RenegotiationAddsSctpInit(t *testing.T) {
 	defer report()
 
 	s := SettingEngine{}
-	s.EnableSctpSnap(true)
+	s.EnableSCTPSnap(true)
 	api := NewAPI(WithSettingEngine(s))
 
 	offerPC, err := api.NewPeerConnection(Configuration{})

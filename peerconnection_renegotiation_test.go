@@ -593,6 +593,7 @@ func TestPeerConnection_Renegotiation_Trickle(t *testing.T) {
 	defer report()
 
 	settingEngine := SettingEngine{}
+	settingEngine.SetSTUNGatherTimeout(time.Second)
 
 	api := NewAPI(WithSettingEngine(settingEngine))
 
@@ -1710,4 +1711,28 @@ func TestPeerConnection_DTLSRestart(t *testing.T) {
 		require.Same(t, engine, first.dtlsTransport.dtlsConn)
 		require.Empty(t, remoteTLSID(first.CurrentLocalDescription().parsed))
 	}
+}
+
+func TestPeerConnection_RemoteOfferCannotChangeMediaTypeOfMid(t *testing.T) {
+	offerer, answerer, err := newPair()
+	require.NoError(t, err)
+	defer closePairNow(t, offerer, answerer)
+
+	_, err = offerer.AddTransceiverFromKind(RTPCodecTypeAudio)
+	require.NoError(t, err)
+	require.NoError(t, signalPair(offerer, answerer))
+
+	offer, err := offerer.CreateOffer(nil)
+	require.NoError(t, err)
+	for _, mediaType := range []string{"video", "text"} {
+		bad := offer
+		bad.SDP = strings.Replace(offer.SDP, "\r\nm=audio ", "\r\nm="+mediaType+" ", 1)
+		require.NotEqual(t, offer.SDP, bad.SDP)
+		var invalidAccess *rtcerr.InvalidAccessError
+		err := answerer.SetRemoteDescription(bad)
+		require.ErrorAs(t, err, &invalidAccess)
+		require.ErrorIs(t, err, errPeerConnRemoteMediaTypeChanged)
+		assert.Equal(t, SignalingStateStable, answerer.SignalingState())
+	}
+	require.NoError(t, answerer.SetRemoteDescription(offer))
 }

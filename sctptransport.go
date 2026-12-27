@@ -217,6 +217,7 @@ func (r *SCTPTransport) sctpClientOptions(netConn net.Conn, maxMessageSize uint3
 		sctp.WithLoggerFactory(r.api.settingEngine.LoggerFactory),
 		sctp.WithMTU(sctpOutboundMTU),
 		sctp.WithMaxMessageSize(maxMessageSize),
+		sctp.WithEnableZeroChecksum(true),
 	}
 
 	return append(opts, r.optionalSCTPClientOptions()...)
@@ -229,10 +230,6 @@ func (r *SCTPTransport) optionalSCTPClientOptions() []sctp.ClientOption {
 		opts = append(opts, sctp.WithMaxReceiveBufferSize(r.api.settingEngine.sctp.maxReceiveBufferSize))
 	}
 
-	if r.api.settingEngine.sctp.enableZeroChecksum {
-		opts = append(opts, sctp.WithEnableZeroChecksum(true))
-	}
-
 	if r.api.settingEngine.dataChannelBlockWrite {
 		opts = append(opts, sctp.WithBlockWrite(true))
 	}
@@ -241,6 +238,13 @@ func (r *SCTPTransport) optionalSCTPClientOptions() []sctp.ClientOption {
 		opts = append(
 			opts,
 			sctp.WithRTOMax(float64(r.api.settingEngine.sctp.rtoMax)/float64(time.Millisecond)),
+		)
+	}
+
+	if r.api.settingEngine.sctp.rtoMin > 0 {
+		opts = append(
+			opts,
+			sctp.WithRTOMin(float64(r.api.settingEngine.sctp.rtoMin)/float64(time.Millisecond)),
 		)
 	}
 
@@ -656,7 +660,7 @@ func (r *SCTPTransport) GetSctpInit() []byte {
 		var err error
 		r.localSctpInit, err = sctp.GenerateOutOfBandToken(sctp.Config{
 			MaxReceiveBufferSize: r.api.settingEngine.sctp.maxReceiveBufferSize,
-			EnableZeroChecksum:   r.api.settingEngine.sctp.enableZeroChecksum,
+			EnableZeroChecksum:   true,
 		})
 		if err != nil {
 			r.log.Warnf("Failed to create sctp-init: %v", err)

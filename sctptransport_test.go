@@ -186,6 +186,7 @@ func TestSCTPTransportStartContextCancelAfterConnected(t *testing.T) {
 	n, err := receiver.Read(buf)
 	require.NoError(t, err)
 	assert.Equal(t, message, buf[:n])
+	require.NoError(t, receiver.SetReadDeadline(time.Time{}))
 	assert.Equal(t, SCTPTransportStateConnected, stackA.sctp.State())
 }
 
@@ -225,13 +226,6 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 			wantExtra: 1,
 		},
 		{
-			name: "EnableZeroChecksum",
-			configure: func(se *SettingEngine) {
-				se.sctp.enableZeroChecksum = true
-			},
-			wantExtra: 1,
-		},
-		{
 			name: "BlockWrite",
 			configure: func(se *SettingEngine) {
 				se.dataChannelBlockWrite = true
@@ -242,6 +236,13 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 			name: "RTOMax",
 			configure: func(se *SettingEngine) {
 				se.sctp.rtoMax = time.Second
+			},
+			wantExtra: 1,
+		},
+		{
+			name: "RTOMin",
+			configure: func(se *SettingEngine) {
+				se.sctp.rtoMin = 300 * time.Millisecond
 			},
 			wantExtra: 1,
 		},
@@ -270,9 +271,9 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 			name: "AllOptional",
 			configure: func(se *SettingEngine) {
 				se.sctp.maxReceiveBufferSize = 1024
-				se.sctp.enableZeroChecksum = true
 				se.dataChannelBlockWrite = true
 				se.sctp.rtoMax = time.Second
+				se.sctp.rtoMin = 300 * time.Millisecond
 				se.sctp.minCwnd = 11
 				se.sctp.fastRtxWnd = 22
 				se.sctp.cwndCAStep = 33
@@ -494,6 +495,8 @@ func TestSCTPTransportOutOfBandNegotiatedDataChannelDetach(t *testing.T) { //nol
 				n, err1 := dc1.dataChannel.Read(buf)
 				assert.NoError(t, err1)
 				assert.Equal(t, "hello", string(buf[:n]), "invalid read")
+				// The deadline's goroutine otherwise outlives this test.
+				assert.NoError(t, dc1.dataChannel.SetReadDeadline(time.Time{}))
 			}()
 			go func() {
 				defer wg.Done()
