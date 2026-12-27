@@ -521,29 +521,81 @@ func (r *RTPSender) collectStats(collector *statsReportCollector, statsGetter st
 		collector.Collecting()
 
 		outboundStats := OutboundRTPStreamStats{
-			Mid:         mid,
-			Rid:         trackEncoding.track.RID(),
-			Timestamp:   now,
-			Type:        StatsTypeOutboundRTP,
-			ID:          fmt.Sprintf("outbound-rtp-%d", uint32(trackEncoding.ssrc)),
-			SSRC:        trackEncoding.ssrc,
-			Kind:        r.kind.String(),
-			TransportID: r.transport.statsID,
+			SentRTPStreamStats: SentRTPStreamStats{
+				RTPStreamStats: RTPStreamStats{
+					Timestamp:   now,
+					Type:        StatsTypeOutboundRTP,
+					ID:          fmt.Sprintf("outbound-rtp-%d", uint32(trackEncoding.ssrc)),
+					SSRC:        trackEncoding.ssrc,
+					Kind:        r.kind.String(),
+					TransportID: r.transport.statsID,
+				},
+			},
+			Mid: mid,
+			Rid: trackEncoding.track.RID(),
 		}
 		if codecs := trackEncoding.context.params.Codecs; len(codecs) > 0 {
-			outboundStats.CodecID = codecs[0].statsID
+			outboundStats.CodecID = fmt.Sprintf("OutboundCodec%d", codecs[0].PayloadType)
+			codecs[0].collectStats(collector, outboundStats.CodecID, now, r.transport.statsID)
 		}
-		if stats := statsGetter.Get(uint32(trackEncoding.ssrc)); stats != nil {
-			outboundStats.PacketsSent = stats.OutboundRTPStreamStats.PacketsSent
-			outboundStats.BytesSent = stats.OutboundRTPStreamStats.BytesSent
-			outboundStats.HeaderBytesSent = stats.OutboundRTPStreamStats.HeaderBytesSent
-			outboundStats.NACKCount = stats.OutboundRTPStreamStats.NACKCount
-			outboundStats.FIRCount = stats.OutboundRTPStreamStats.FIRCount
-			outboundStats.PLICount = stats.OutboundRTPStreamStats.PLICount
+		stats := statsGetter.Get(uint32(trackEncoding.ssrc))
+		populateOutboundStats(&outboundStats, stats)
+
+		if remoteStats, ok := newRemoteInboundRTPStreamStats(outboundStats, stats); ok {
+			outboundStats.RemoteID = remoteStats.ID
+			collector.Collecting()
+			collector.Collect(remoteStats.ID, remoteStats)
 		}
 
 		collector.Collect(outboundStats.ID, outboundStats)
 	}
+}
+
+func populateOutboundStats(outboundStats *OutboundRTPStreamStats, stats *stats.Stats) {
+	if stats == nil {
+		return
+	}
+
+	outboundStats.PacketsSent = stats.OutboundRTPStreamStats.PacketsSent
+	outboundStats.BytesSent = stats.OutboundRTPStreamStats.BytesSent
+	outboundStats.HeaderBytesSent = stats.OutboundRTPStreamStats.HeaderBytesSent
+	outboundStats.NACKCount = stats.OutboundRTPStreamStats.NACKCount
+	outboundStats.FIRCount = stats.OutboundRTPStreamStats.FIRCount
+	outboundStats.PLICount = stats.OutboundRTPStreamStats.PLICount
+}
+
+func newRemoteInboundRTPStreamStats(
+	outboundStats OutboundRTPStreamStats, stats *stats.Stats,
+) (RemoteInboundRTPStreamStats, bool) {
+	if stats == nil {
+		return RemoteInboundRTPStreamStats{}, false
+	}
+	remote := stats.RemoteInboundRTPStreamStats
+	if remote.PacketsReceived == 0 && remote.RoundTripTimeMeasurements == 0 {
+		return RemoteInboundRTPStreamStats{}, false
+	}
+
+	return RemoteInboundRTPStreamStats{
+		ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   outboundStats.Timestamp,
+				Type:        StatsTypeRemoteInboundRTP,
+				ID:          fmt.Sprintf("remote-inbound-rtp-%d", uint32(outboundStats.SSRC)),
+				SSRC:        outboundStats.SSRC,
+				Kind:        outboundStats.Kind,
+				TransportID: outboundStats.TransportID,
+				CodecID:     outboundStats.CodecID,
+			},
+			PacketsReceived: remote.PacketsReceived,
+			PacketsLost:     remote.PacketsLost,
+			Jitter:          remote.Jitter,
+		},
+		LocalID:                   outboundStats.ID,
+		RoundTripTime:             remote.RoundTripTime.Seconds(),
+		TotalRoundTripTime:        remote.TotalRoundTripTime.Seconds(),
+		FractionLost:              remote.FractionLost,
+		RoundTripTimeMeasurements: remote.RoundTripTimeMeasurements,
+	}, true
 }
 
 // hasSent tells if data has been ever sent for this instance.

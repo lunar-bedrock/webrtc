@@ -57,16 +57,15 @@ type statSample struct {
 
 func getStatsSamples() []statSample { //nolint:cyclop
 	codecStats := CodecStats{
-		Timestamp:      1688978831527.718,
-		Type:           StatsTypeCodec,
-		ID:             "COT01_111_minptime=10;useinbandfec=1",
-		PayloadType:    111,
-		TransportID:    "T01",
-		MimeType:       "audio/opus",
-		ClockRate:      48000,
-		Channels:       2,
-		SDPFmtpLine:    "minptime=10;useinbandfec=1",
-		Implementation: "libvpx",
+		Timestamp:   1688978831527.718,
+		Type:        StatsTypeCodec,
+		ID:          "COT01_111_minptime=10;useinbandfec=1",
+		PayloadType: 111,
+		TransportID: "T01",
+		MimeType:    "audio/opus",
+		ClockRate:   48000,
+		Channels:    2,
+		SDPFmtpLine: "minptime=10;useinbandfec=1",
 	}
 	codecStatsJSON := `
 {
@@ -78,20 +77,26 @@ func getStatsSamples() []statSample { //nolint:cyclop
 	"mimeType": "audio/opus",
 	"clockRate": 48000,
 	"channels": 2,
-	"sdpFmtpLine": "minptime=10;useinbandfec=1",
-	"implementation": "libvpx"
+	"sdpFmtpLine": "minptime=10;useinbandfec=1"
 }
 `
 	inboundRTPStreamStats := InboundRTPStreamStats{
+		ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   1688978831527.718,
+				ID:          "IT01A2184088143",
+				Type:        StatsTypeInboundRTP,
+				SSRC:        2184088143,
+				Kind:        "audio",
+				TransportID: "T01",
+				CodecID:     "CIT01_111_minptime=10;useinbandfec=1",
+			},
+			PacketsReceived: 6,
+			PacketsLost:     7,
+			Jitter:          8,
+		},
 		Rid:                            "q",
 		Mid:                            "1",
-		Timestamp:                      1688978831527.718,
-		ID:                             "IT01A2184088143",
-		Type:                           StatsTypeInboundRTP,
-		SSRC:                           2184088143,
-		Kind:                           "audio",
-		TransportID:                    "T01",
-		CodecID:                        "CIT01_111_minptime=10;useinbandfec=1",
 		TotalProcessingDelay:           23,
 		NACKCount:                      3,
 		JitterBufferDelay:              24,
@@ -107,9 +112,6 @@ func getStatsSamples() []statSample { //nolint:cyclop
 		AudioLevel:                     34,
 		TotalAudioEnergy:               35,
 		TotalSamplesDuration:           36,
-		PacketsReceived:                6,
-		PacketsLost:                    7,
-		Jitter:                         8,
 		PacketsDiscarded:               9,
 		TrackIdentifier:                "d57dbc4b-484b-4b40-9088-d3150e3a2010",
 		RemoteID:                       "ROA2184088143",
@@ -165,15 +167,21 @@ func getStatsSamples() []statSample { //nolint:cyclop
 }
 `
 	outboundRTPStreamStats := OutboundRTPStreamStats{
+		SentRTPStreamStats: SentRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   1688978831527.718,
+				Type:        StatsTypeOutboundRTP,
+				ID:          "OT01A2184088143",
+				SSRC:        2184088143,
+				Kind:        "video",
+				TransportID: "T01",
+				CodecID:     "COT01_111_minptime=10;useinbandfec=1",
+			},
+			PacketsSent: 6,
+			BytesSent:   9,
+		},
 		Mid:                      "1",
 		Rid:                      "hi",
-		Timestamp:                1688978831527.718,
-		Type:                     StatsTypeOutboundRTP,
-		ID:                       "OT01A2184088143",
-		SSRC:                     2184088143,
-		Kind:                     "video",
-		TransportID:              "T01",
-		CodecID:                  "COT01_111_minptime=10;useinbandfec=1",
 		HeaderBytesSent:          24,
 		RetransmittedPacketsSent: 25,
 		RetransmittedBytesSent:   26,
@@ -181,12 +189,9 @@ func getStatsSamples() []statSample { //nolint:cyclop
 		PLICount:                 2,
 		NACKCount:                3,
 		QPSum:                    5,
-		PacketsSent:              6,
-		BytesSent:                9,
 		RemoteID:                 "ROA2184088143",
 		LastPacketSentTimestamp:  11,
 		TargetBitrate:            12,
-		TotalEncodedBytesTarget:  27,
 		FrameWidth:               28,
 		FrameHeight:              29,
 		FramesPerSecond:          30,
@@ -235,7 +240,6 @@ func getStatsSamples() []statSample { //nolint:cyclop
   "remoteId": "ROA2184088143",
   "lastPacketSentTimestamp": 11,
   "targetBitrate": 12,
-  "totalEncodedBytesTarget": 27,
   "frameWidth": 28,
   "frameHeight": 29,
   "framesPerSecond": 30,
@@ -263,21 +267,20 @@ func getStatsSamples() []statSample { //nolint:cyclop
 }
 `
 	remoteInboundRTPStreamStats := RemoteInboundRTPStreamStats{
-		Timestamp:                 1688978831527.718,
-		Type:                      StatsTypeRemoteInboundRTP,
-		ID:                        "RIA2184088143",
-		SSRC:                      2184088143,
-		Kind:                      "audio",
-		TransportID:               "T01",
-		CodecID:                   "COT01_111_minptime=10;useinbandfec=1",
-		FIRCount:                  1,
-		PLICount:                  2,
-		NACKCount:                 3,
-		QPSum:                     5,
-		PacketsReceived:           6,
-		PacketsLost:               7,
-		Jitter:                    8,
-		PacketsDiscarded:          9,
+		ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   1688978831527.718,
+				Type:        StatsTypeRemoteInboundRTP,
+				ID:          "RIA2184088143",
+				SSRC:        2184088143,
+				Kind:        "audio",
+				TransportID: "T01",
+				CodecID:     "COT01_111_minptime=10;useinbandfec=1",
+			},
+			PacketsReceived: 6,
+			PacketsLost:     7,
+			Jitter:          8,
+		},
 		LocalID:                   "RIA2184088143",
 		RoundTripTime:             19,
 		TotalRoundTripTime:        21,
@@ -293,14 +296,9 @@ func getStatsSamples() []statSample { //nolint:cyclop
   "kind": "audio",
   "transportId": "T01",
   "codecId": "COT01_111_minptime=10;useinbandfec=1",
-  "firCount": 1,
-  "pliCount": 2,
-  "nackCount": 3,
-  "qpSum": 5,
   "packetsReceived": 6,
   "packetsLost": 7,
   "jitter": 8,
-  "packetsDiscarded": 9,
   "localId": "RIA2184088143",
   "roundTripTime": 19,
   "totalRoundTripTime": 21,
@@ -309,19 +307,19 @@ func getStatsSamples() []statSample { //nolint:cyclop
 }
 `
 	remoteOutboundRTPStreamStats := RemoteOutboundRTPStreamStats{
-		Timestamp:                 1688978831527.718,
-		Type:                      StatsTypeRemoteOutboundRTP,
-		ID:                        "ROA2184088143",
-		SSRC:                      2184088143,
-		Kind:                      "audio",
-		TransportID:               "T01",
-		CodecID:                   "CIT01_111_minptime=10;useinbandfec=1",
-		FIRCount:                  1,
-		PLICount:                  2,
-		NACKCount:                 3,
-		QPSum:                     5,
-		PacketsSent:               1259,
-		BytesSent:                 92654,
+		SentRTPStreamStats: SentRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   1688978831527.718,
+				Type:        StatsTypeRemoteOutboundRTP,
+				ID:          "ROA2184088143",
+				SSRC:        2184088143,
+				Kind:        "audio",
+				TransportID: "T01",
+				CodecID:     "CIT01_111_minptime=10;useinbandfec=1",
+			},
+			PacketsSent: 1259,
+			BytesSent:   92654,
+		},
 		LocalID:                   "IT01A2184088143",
 		RemoteTimestamp:           1689668361298,
 		ReportsSent:               9,
@@ -338,10 +336,6 @@ func getStatsSamples() []statSample { //nolint:cyclop
   "kind": "audio",
   "transportId": "T01",
   "codecId": "CIT01_111_minptime=10;useinbandfec=1",
-  "firCount": 1,
-  "pliCount": 2,
-  "nackCount": 3,
-  "qpSum": 5,
   "packetsSent": 1259,
   "bytesSent": 92654,
   "localId": "IT01A2184088143",
@@ -784,26 +778,57 @@ func TestRTPStreamStatsMarshalKindGating(t *testing.T) {
 		return members
 	}
 
-	audio := marshalMembers(t, InboundRTPStreamStats{Type: StatsTypeInboundRTP, Kind: "audio", FrameWidth: 640})
+	audio := marshalMembers(t, InboundRTPStreamStats{
+		ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Type: StatsTypeInboundRTP,
+				Kind: "audio",
+			},
+		},
+		FrameWidth: 640,
+	})
 	assert.Contains(t, audio, "audioLevel")
 	assert.Contains(t, audio, "packetsReceived")
 	for _, member := range inboundRTPVideoOnlyMembers {
 		assert.NotContains(t, audio, member)
 	}
 
-	video := marshalMembers(t, InboundRTPStreamStats{Type: StatsTypeInboundRTP, Kind: "video", AudioLevel: 0.5})
+	video := marshalMembers(t, InboundRTPStreamStats{
+		ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Type: StatsTypeInboundRTP,
+				Kind: "video",
+			},
+		},
+		AudioLevel: 0.5,
+	})
 	assert.Equal(t, float64(0), video["framesDecoded"])
 	assert.Contains(t, video, "packetsReceived")
 	for _, member := range inboundRTPAudioOnlyMembers {
 		assert.NotContains(t, video, member)
 	}
 
-	outboundAudio := marshalMembers(t, OutboundRTPStreamStats{Type: StatsTypeOutboundRTP, Kind: "audio", Rid: "hi"})
+	outboundAudio := marshalMembers(t, OutboundRTPStreamStats{
+		SentRTPStreamStats: SentRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Type: StatsTypeOutboundRTP,
+				Kind: "audio",
+			},
+		},
+		Rid: "hi",
+	})
 	assert.Contains(t, outboundAudio, "packetsSent")
 	for _, member := range outboundRTPVideoOnlyMembers {
 		assert.NotContains(t, outboundAudio, member)
 	}
-	assert.Contains(t, marshalMembers(t, OutboundRTPStreamStats{Type: StatsTypeOutboundRTP, Kind: "video"}), "framesEncoded")
+	assert.Contains(t, marshalMembers(t, OutboundRTPStreamStats{
+		SentRTPStreamStats: SentRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Type: StatsTypeOutboundRTP,
+				Kind: "video",
+			},
+		},
+	}), "framesEncoded")
 }
 
 func TestStatsUnmarshal(t *testing.T) {
@@ -843,16 +868,6 @@ func getDataChannelStats(t *testing.T, report StatsReport, dc *DataChannel) Data
 	stats, ok := report.GetDataChannelStats(dc)
 	assert.True(t, ok)
 	assert.Equal(t, stats.Type, StatsTypeDataChannel)
-
-	return stats
-}
-
-func getCodecStats(t *testing.T, report StatsReport, c *RTPCodecParameters) CodecStats {
-	t.Helper()
-
-	stats, ok := report.GetCodecStats(c)
-	assert.True(t, ok)
-	assert.Equal(t, stats.Type, StatsTypeCodec)
 
 	return stats
 }
@@ -997,6 +1012,11 @@ func assertInboundRTPStats(t *testing.T, report StatsReport, pc *PeerConnection)
 				assert.NotEmpty(t, inboundStats.Kind)
 				transportStats := getTransportStats(t, report, receiver.Transport())
 				assert.Equal(t, transportStats.ID, inboundStats.TransportID)
+				codecStats, ok := report[inboundStats.CodecID].(CodecStats)
+				require.True(t, ok)
+				assert.Equal(t, tr.Codec().MimeType, codecStats.MimeType)
+				assert.Equal(t, tr.Codec().PayloadType, codecStats.PayloadType)
+				assert.Equal(t, transportStats.ID, codecStats.TransportID)
 				assert.Greater(t, inboundStats.PacketsReceived, uint64(0))
 				assert.GreaterOrEqual(t, inboundStats.PacketsLost, int64(0))
 				assert.Greater(t, inboundStats.BytesReceived, uint64(0))
@@ -1025,6 +1045,10 @@ func assertOutboundRTPStats(t *testing.T, report StatsReport, pc *PeerConnection
 		assert.Equal(t, "video", outboundStats.Kind)
 		transportStats := getTransportStats(t, report, sender.Transport())
 		assert.Equal(t, transportStats.ID, outboundStats.TransportID)
+		codecStats, ok := report[outboundStats.CodecID].(CodecStats)
+		require.True(t, ok)
+		assert.Equal(t, MimeTypeVP8, codecStats.MimeType)
+		assert.Equal(t, transportStats.ID, codecStats.TransportID)
 		assert.Greater(t, outboundStats.PacketsSent, uint64(0))
 		assert.Greater(t, outboundStats.BytesSent, uint64(0))
 		assert.Greater(t, outboundStats.HeaderBytesSent, uint64(0))
@@ -1239,13 +1263,14 @@ func TestPeerConnection_GetStats(t *testing.T) { //nolint:cyclop // involves mul
 	reportPCOffer = offerPC.GetStats()
 	assertOutboundRTPStats(t, reportPCOffer, offerPC)
 	assert.NoError(t, err)
-	for i := range offerPC.api.mediaEngine.videoCodecs {
-		codecStat := getCodecStats(t, reportPCOffer, &(offerPC.api.mediaEngine.videoCodecs[i]))
-		assert.NotEmpty(t, codecStat)
-	}
-	for i := range offerPC.api.mediaEngine.audioCodecs {
-		codecStat := getCodecStats(t, reportPCOffer, &(offerPC.api.mediaEngine.audioCodecs[i]))
-		assert.NotEmpty(t, codecStat)
+	for _, report := range []StatsReport{reportPCOffer, reportPCAnswer} {
+		codecs := 0
+		for _, s := range report {
+			if _, ok := s.(CodecStats); ok {
+				codecs++
+			}
+		}
+		assert.Equal(t, 1, codecs)
 	}
 
 	// Close answer DC now
@@ -1358,6 +1383,73 @@ func TestPeerConnection_GetStats_Closed(t *testing.T) {
 	assert.NoError(t, pc.Close())
 
 	pc.GetStats()
+}
+
+// GetStats on a closed PeerConnection must return the final values of the stats.
+func TestPeerConnection_GetStats_RetainedAfterClose(t *testing.T) {
+	offerPC, answerPC, router := createVNetPair(t, nil)
+	t.Cleanup(func() { assert.NoError(t, router.Stop()) })
+	t.Cleanup(func() { closePairNow(t, offerPC, answerPC) })
+
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	require.NoError(t, err)
+	sender, err := offerPC.AddTrack(track)
+	require.NoError(t, err)
+	ssrc := sender.GetParameters().Encodings[0].SSRC
+
+	onTrack := make(chan struct{})
+	answerPC.OnTrack(func(remote *TrackRemote, _ *RTPReceiver) {
+		if _, _, err := remote.ReadRTP(); err == nil {
+			close(onTrack)
+		}
+	})
+	require.NoError(t, signalPair(offerPC, answerPC))
+	require.Eventually(t, func() bool {
+		assert.NoError(t, track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: 20 * time.Millisecond}))
+		select {
+		case <-onTrack:
+		default:
+			return false
+		}
+		report := answerPC.GetStats()
+		inbound := findInboundRTPStatsBySSRC(report, ssrc)
+		offerReport := offerPC.GetStats()
+		outbound := findOutboundRTPStatsBySSRC(offerReport, ssrc)
+
+		return len(inbound) == 1 && inbound[0].PacketsReceived > 0 &&
+			len(outbound) == 1 && outbound[0].PacketsSent > 0 &&
+			getSctpTransportStats(t, report).BytesReceived > 0 &&
+			getSctpTransportStats(t, offerReport).Metadata != nil
+	}, 10*time.Second, 20*time.Millisecond)
+
+	closePairNow(t, offerPC, answerPC)
+
+	report := answerPC.GetStats()
+	var iceBytesReceived uint64
+	for _, pair := range findCandidatePairStats(t, report) {
+		iceBytesReceived += pair.BytesReceived
+	}
+	assert.Positive(t, iceBytesReceived)
+	assert.NotEmpty(t, findLocalCandidateStats(report))
+	assert.NotEmpty(t, findRemoteCandidateStats(report))
+
+	inbound := findInboundRTPStatsBySSRC(report, ssrc)
+	require.Len(t, inbound, 1)
+	assert.Positive(t, inbound[0].PacketsReceived)
+	offerReport := offerPC.GetStats()
+	outbound := findOutboundRTPStatsBySSRC(offerReport, ssrc)
+	require.Len(t, outbound, 1)
+	assert.Positive(t, outbound[0].PacketsSent)
+
+	assert.Positive(t, getSctpTransportStats(t, report).BytesReceived)
+	sctpStats := getSctpTransportStats(t, offerReport)
+	require.NotNil(t, sctpStats.Metadata)
+	metadata := *sctpStats.Metadata
+	sctpStats.Metadata.MessageInterleavingEnabled = !metadata.MessageInterleavingEnabled
+	offerReport = offerPC.GetStats()
+	assert.Equal(t, &metadata, getSctpTransportStats(t, offerReport).Metadata)
+	assert.Equal(t, inbound, findInboundRTPStatsBySSRC(answerPC.GetStats(), ssrc))
+	assert.Equal(t, outbound, findOutboundRTPStatsBySSRC(offerReport, ssrc))
 }
 
 func TestUnmarshalStatsJSON_TypeFieldUnmarshalError(t *testing.T) {
@@ -1910,48 +2002,6 @@ func TestStatsReport_GetCertificateStats_Success(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
-func TestStatsReport_GetCodecStats_MissingEntry(t *testing.T) {
-	codec := &RTPCodecParameters{statsID: "CODEC1"}
-	r := StatsReport{}
-
-	got, ok := r.GetCodecStats(codec)
-
-	assert.False(t, ok)
-	assert.Equal(t, CodecStats{}, got)
-}
-
-func TestStatsReport_GetCodecStats_WrongType(t *testing.T) {
-	codec := &RTPCodecParameters{statsID: "CODEC2"}
-
-	r := StatsReport{
-		"CODEC2": PeerConnectionStats{ID: "not-codec"},
-	}
-
-	got, ok := r.GetCodecStats(codec)
-
-	assert.False(t, ok)
-	assert.Equal(t, CodecStats{}, got)
-}
-
-func TestStatsReport_GetCodecStats_Success(t *testing.T) {
-	statsID := "CODEC3"
-	codec := &RTPCodecParameters{statsID: statsID}
-
-	want := CodecStats{
-		ID:   statsID,
-		Type: StatsTypeCodec,
-	}
-
-	r := StatsReport{
-		statsID: want,
-	}
-
-	got, ok := r.GetCodecStats(codec)
-
-	require.True(t, ok)
-	assert.Equal(t, want, got)
-}
-
 func TestDefaultAudioPlayoutStatsProvider_AccumulateSnapshot(t *testing.T) {
 	provider := NewAudioPlayoutStatsProvider("media-playout-1001")
 
@@ -2069,4 +2119,101 @@ func TestStatsReport_DataChannelsHaveDistinctStableIDs(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, stats.ID, current.ID)
 	}
+}
+
+func TestPeerConnection_GetStats_RemoteRTPStreamStats(t *testing.T) {
+	offerPC, answerPC, err := newPair()
+	require.NoError(t, err)
+	defer closePairNow(t, offerPC, answerPC)
+
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	require.NoError(t, err)
+	sender, err := offerPC.AddTrack(track)
+	require.NoError(t, err)
+
+	go func() {
+		for {
+			if _, _, readErr := sender.ReadRTCP(); readErr != nil {
+				return
+			}
+		}
+	}()
+	answerPC.OnTrack(func(track *TrackRemote, receiver *RTPReceiver) {
+		go func() {
+			for {
+				if _, _, readErr := receiver.ReadRTCP(); readErr != nil {
+					return
+				}
+			}
+		}()
+		for {
+			if _, _, readErr := track.ReadRTP(); readErr != nil {
+				return
+			}
+		}
+	})
+
+	require.NoError(t, signalPairForStats(offerPC, answerPC))
+
+	ssrc := sender.GetParameters().Encodings[0].SSRC
+	var outbound OutboundRTPStreamStats
+	var inbound InboundRTPStreamStats
+	var offerReport, answerReport StatsReport
+	require.Eventually(t, func() bool {
+		assert.NoError(t, track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: time.Second / 30}))
+
+		offerReport, answerReport = offerPC.GetStats(), answerPC.GetStats()
+		outbounds := findOutboundRTPStatsBySSRC(offerReport, ssrc)
+		inbounds := findInboundRTPStatsBySSRC(answerReport, ssrc)
+		if len(outbounds) != 1 || len(inbounds) != 1 {
+			return false
+		}
+		outbound, inbound = outbounds[0], inbounds[0]
+
+		return outbound.RemoteID != "" && inbound.RemoteID != ""
+	}, 10*time.Second, 20*time.Millisecond)
+
+	remoteInbound, ok := offerReport[outbound.RemoteID].(RemoteInboundRTPStreamStats)
+	require.True(t, ok)
+	assert.Equal(t, StatsTypeRemoteInboundRTP, remoteInbound.Type)
+	assert.Equal(t, ssrc, remoteInbound.SSRC)
+	assert.Equal(t, outbound.ID, remoteInbound.LocalID)
+	assert.Equal(t, outbound.TransportID, remoteInbound.TransportID)
+	assert.NotZero(t, remoteInbound.PacketsReceived)
+
+	remoteOutbound, ok := answerReport[inbound.RemoteID].(RemoteOutboundRTPStreamStats)
+	require.True(t, ok)
+	assert.Equal(t, StatsTypeRemoteOutboundRTP, remoteOutbound.Type)
+	assert.Equal(t, ssrc, remoteOutbound.SSRC)
+	assert.Equal(t, inbound.ID, remoteOutbound.LocalID)
+	assert.Equal(t, inbound.TransportID, remoteOutbound.TransportID)
+	assert.NotZero(t, remoteOutbound.ReportsSent)
+	assert.NotZero(t, remoteOutbound.PacketsSent)
+}
+
+func TestPeerConnection_GetStats_WhileConnecting(t *testing.T) {
+	offerPC, answerPC, err := newPair()
+	require.NoError(t, err)
+	defer closePairNow(t, offerPC, answerPC)
+
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				offerPC.GetStats()
+				answerPC.GetStats()
+			}
+		}
+	}()
+
+	connected := untilConnectionState(PeerConnectionStateConnected, offerPC, answerPC)
+	require.NoError(t, signalPair(offerPC, answerPC))
+	<-connected
+	close(done)
+	<-stopped
 }

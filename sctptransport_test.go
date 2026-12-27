@@ -8,6 +8,7 @@ package webrtc
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"strings"
@@ -186,6 +187,7 @@ func TestSCTPTransportStartContextCancelAfterConnected(t *testing.T) {
 	n, err := receiver.Read(buf)
 	require.NoError(t, err)
 	assert.Equal(t, message, buf[:n])
+	require.NoError(t, receiver.SetReadDeadline(time.Time{}))
 	assert.Equal(t, SCTPTransportStateConnected, stackA.sctp.State())
 }
 
@@ -199,6 +201,80 @@ func TestNewSCTPTransportMetadata(t *testing.T) {
 	metadata := newSCTPTransportMetadata(sctp.AssociationMetadata{MessageInterleavingEnabled: true, PartialReliabilityMode: sctp.PartialReliabilityModeIForwardTSN, ZeroChecksumSendingEnabled: true, ZeroChecksumReceivingEnabled: true})
 
 	assert.Equal(t, SCTPTransportMetadata{MessageInterleavingEnabled: true, PartialReliabilityMode: SCTPTransportPartialReliabilityModeIForwardTSN, ZeroChecksumSendingEnabled: true, ZeroChecksumReceivingEnabled: true}, metadata)
+}
+
+func TestSCTPTransportZeroChecksumDefault(t *testing.T) {
+	assertSCTPZeroChecksum(t, SettingEngine{}, false)
+}
+
+func TestSCTPTransportZeroChecksumOptIn(t *testing.T) {
+	var settings SettingEngine
+	settings.EnableSCTPZeroChecksum(true)
+	assertSCTPZeroChecksum(t, settings, true)
+	settings.EnableSCTPZeroChecksum(false)
+	assertSCTPZeroChecksum(t, settings, false)
+}
+
+// assertSCTPZeroChecksum checks the first packet and the bare INIT chunk used by SNAP.
+func assertSCTPZeroChecksum(t *testing.T, settings SettingEngine, want bool) {
+	t.Helper()
+
+	transport := NewAPI(WithSettingEngine(settings)).NewSCTPTransport(nil)
+	client, peer := net.Pipe()
+	defer func() {
+		_ = client.Close()
+		_ = peer.Close()
+	}()
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		_, err := sctp.ClientContext(ctx, transport.sctpClientOptions(client, defaultMaxSCTPMessageSize)...)
+		done <- err
+	}()
+
+	packet := make([]byte, sctpOutboundMTU)
+	n, err := peer.Read(packet)
+	cancel()
+	require.NoError(t, err)
+	require.ErrorIs(t, <-done, context.Canceled)
+
+	const commonHeaderSize = 12
+	require.Greater(t, n, commonHeaderSize)
+	assert.Equal(t, want, initHasZeroChecksum(t, packet[commonHeaderSize:n]), "SCTP INIT (%d bytes)", n)
+
+	transport.lock.Lock()
+	token := transport.GetSctpInit()
+	transport.lock.Unlock()
+	assert.Equal(t, want, initHasZeroChecksum(t, token), "SNAP INIT (%d bytes)", len(token))
+}
+
+// initHasZeroChecksum checks the aligned INIT parameters for the RFC 9653 DTLS method.
+func initHasZeroChecksum(t *testing.T, chunk []byte) bool {
+	t.Helper()
+
+	const fixedSize = 20
+	require.GreaterOrEqual(t, len(chunk), fixedSize)
+	require.Equal(t, byte(1), chunk[0])
+	end := int(binary.BigEndian.Uint16(chunk[2:]))
+	require.GreaterOrEqual(t, end, fixedSize)
+	require.LessOrEqual(t, end, len(chunk))
+	for offset := fixedSize; offset < end; {
+		require.GreaterOrEqual(t, end-offset, 4)
+		size := int(binary.BigEndian.Uint16(chunk[offset+2:]))
+		require.GreaterOrEqual(t, size, 4)
+		require.LessOrEqual(t, size, end-offset)
+		if binary.BigEndian.Uint16(chunk[offset:]) == 0x8001 {
+			require.Equal(t, 8, size)
+			require.Equal(t, uint32(1), binary.BigEndian.Uint32(chunk[offset+4:]))
+
+			return true
+		}
+		offset += (size + 3) &^ 3
+	}
+
+	return false
 }
 
 func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
@@ -227,7 +303,7 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 		{
 			name: "EnableZeroChecksum",
 			configure: func(se *SettingEngine) {
-				se.sctp.enableZeroChecksum = true
+				se.EnableSCTPZeroChecksum(true)
 			},
 			wantExtra: 1,
 		},
@@ -242,6 +318,13 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 			name: "RTOMax",
 			configure: func(se *SettingEngine) {
 				se.sctp.rtoMax = time.Second
+			},
+			wantExtra: 1,
+		},
+		{
+			name: "RTOMin",
+			configure: func(se *SettingEngine) {
+				se.sctp.rtoMin = 300 * time.Millisecond
 			},
 			wantExtra: 1,
 		},
@@ -270,14 +353,15 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 			name: "AllOptional",
 			configure: func(se *SettingEngine) {
 				se.sctp.maxReceiveBufferSize = 1024
-				se.sctp.enableZeroChecksum = true
+				se.EnableSCTPZeroChecksum(true)
 				se.dataChannelBlockWrite = true
 				se.sctp.rtoMax = time.Second
+				se.sctp.rtoMin = 300 * time.Millisecond
 				se.sctp.minCwnd = 11
 				se.sctp.fastRtxWnd = 22
 				se.sctp.cwndCAStep = 33
 			},
-			wantExtra: 7,
+			wantExtra: 8,
 		},
 	}
 
@@ -494,6 +578,8 @@ func TestSCTPTransportOutOfBandNegotiatedDataChannelDetach(t *testing.T) { //nol
 				n, err1 := dc1.dataChannel.Read(buf)
 				assert.NoError(t, err1)
 				assert.Equal(t, "hello", string(buf[:n]), "invalid read")
+				// The deadline's goroutine otherwise outlives this test.
+				assert.NoError(t, dc1.dataChannel.SetReadDeadline(time.Time{}))
 			}()
 			go func() {
 				defer wg.Done()

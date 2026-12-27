@@ -239,10 +239,6 @@ type CodecStats struct {
 	// SDPFmtpLine is the a=fmtp line in the SDP corresponding to the codec,
 	// i.e., after the colon following the PT.
 	SDPFmtpLine string `json:"sdpFmtpLine"`
-
-	// Implementation identifies the implementation used. This is useful for diagnosing
-	// interoperability issues.
-	Implementation string `json:"implementation"`
 }
 
 func (s CodecStats) statsMarker() {}
@@ -257,17 +253,9 @@ func unmarshalCodecStats(b []byte) (CodecStats, error) {
 	return codecStats, nil
 }
 
-// InboundRTPStreamStats contains statistics for an inbound RTP stream that is
-// currently received with this PeerConnection object.
-type InboundRTPStreamStats struct {
-	// Mid represents a mid value of RTPTransceiver owning this stream, if that value is not
-	// null. Otherwise, this member is not present.
-	Mid string `json:"mid"`
-
-	// Rid only exists if a rid has been set for this RTP stream.
-	// Must not exist for audio.
-	Rid string `json:"rid,omitempty"`
-
+// RTPStreamStats contains the members shared by all RTP stream statistics.
+// https://www.w3.org/TR/webrtc-stats/#dom-rtcrtpstreamstats
+type RTPStreamStats struct {
 	// Timestamp is the timestamp associated with this object.
 	Timestamp StatsTimestamp `json:"timestamp"`
 
@@ -293,6 +281,48 @@ type InboundRTPStreamStats struct {
 	// CodecID is a unique identifier that is associated to the object that was inspected
 	// to produce the CodecStats associated with this RTP stream.
 	CodecID string `json:"codecId"`
+}
+
+// ReceivedRTPStreamStats contains the members shared by inbound-rtp and remote-inbound-rtp.
+// https://www.w3.org/TR/webrtc-stats/#dom-rtcreceivedrtpstreamstats
+type ReceivedRTPStreamStats struct {
+	RTPStreamStats
+
+	// PacketsReceived is the total number of RTP packets received for this SSRC.
+	PacketsReceived uint64 `json:"packetsReceived"`
+
+	// PacketsLost is the total number of RTP packets lost for this SSRC. Note that
+	// because of how this is estimated, it can be negative if more packets are received than sent.
+	PacketsLost int64 `json:"packetsLost"`
+
+	// Jitter is the packet jitter measured in seconds for this SSRC
+	Jitter float64 `json:"jitter"`
+}
+
+// SentRTPStreamStats contains the members shared by outbound-rtp and remote-outbound-rtp.
+// https://www.w3.org/TR/webrtc-stats/#dom-rtcsentrtpstreamstats
+type SentRTPStreamStats struct {
+	RTPStreamStats
+
+	// PacketsSent is the total number of RTP packets sent for this SSRC.
+	PacketsSent uint64 `json:"packetsSent"`
+
+	// BytesSent is the total number of bytes sent for this SSRC.
+	BytesSent uint64 `json:"bytesSent"`
+}
+
+// InboundRTPStreamStats contains statistics for an inbound RTP stream that is
+// currently received with this PeerConnection object.
+type InboundRTPStreamStats struct {
+	ReceivedRTPStreamStats
+
+	// Mid represents a mid value of RTPTransceiver owning this stream, if that value is not
+	// null. Otherwise, this member is not present.
+	Mid string `json:"mid"`
+
+	// Rid only exists if a rid has been set for this RTP stream.
+	// Must not exist for audio.
+	Rid string `json:"rid,omitempty"`
 
 	// FIRCount counts the total number of Full Intra Request (FIR) packets received
 	// by the sender. This metric is only valid for video and is sent by receiver.
@@ -411,16 +441,6 @@ type InboundRTPStreamStats struct {
 	// Does not exist for audio.
 	TotalSquaredInterFrameDelay float64 `json:"totalSquaredInterFrameDelay"`
 
-	// PacketsReceived is the total number of RTP packets received for this SSRC.
-	PacketsReceived uint64 `json:"packetsReceived"`
-
-	// PacketsLost is the total number of RTP packets lost for this SSRC. Note that
-	// because of how this is estimated, it can be negative if more packets are received than sent.
-	PacketsLost int64 `json:"packetsLost"`
-
-	// Jitter is the packet jitter measured in seconds for this SSRC
-	Jitter float64 `json:"jitter"`
-
 	// PacketsDiscarded is the cumulative number of RTP packets discarded by the jitter
 	// buffer due to late or early-arrival, i.e., these packets are not played out.
 	// RTP packets discarded due to packet duplication are not reported in this metric.
@@ -431,7 +451,7 @@ type InboundRTPStreamStats struct {
 
 	// RemoteID is used for looking up the remote RemoteOutboundRTPStreamStats object
 	// for the same SSRC.
-	RemoteID string `json:"remoteId"`
+	RemoteID string `json:"remoteId,omitempty"`
 
 	// FramesDecoded represents the total number of frames correctly decoded for this SSRC,
 	// i.e., frames that would be displayed if no frames are dropped. Only valid for video.
@@ -572,6 +592,8 @@ const (
 // OutboundRTPStreamStats contains statistics for an outbound RTP stream that is
 // currently sent with this PeerConnection object.
 type OutboundRTPStreamStats struct {
+	SentRTPStreamStats
+
 	// Mid represents a mid value of RTPTransceiver owning this stream, if that value is not
 	// null. Otherwise, this member is not present.
 	Mid string `json:"mid"`
@@ -583,32 +605,6 @@ type OutboundRTPStreamStats struct {
 	// nolint:godox
 	// TODO: add media-source stats.
 	// MediaSourceID string `json:"mediaSourceId"`
-
-	// Timestamp is the timestamp associated with this object.
-	Timestamp StatsTimestamp `json:"timestamp"`
-
-	// Type is the object's StatsType
-	Type StatsType `json:"type"`
-
-	// ID is a unique id that is associated with the component inspected to produce
-	// this Stats object. Two Stats objects will have the same ID if they were produced
-	// by inspecting the same underlying object.
-	ID string `json:"id"`
-
-	// SSRC is the 32-bit unsigned integer value used to identify the source of the
-	// stream of RTP packets that this stats object concerns.
-	SSRC SSRC `json:"ssrc"`
-
-	// Kind is either "audio" or "video"
-	Kind string `json:"kind"`
-
-	// It is a unique identifier that is associated to the object that was inspected
-	// to produce the TransportStats associated with this RTP stream.
-	TransportID string `json:"transportId"`
-
-	// CodecID is a unique identifier that is associated to the object that was inspected
-	// to produce the CodecStats associated with this RTP stream.
-	CodecID string `json:"codecId"`
 
 	// HeaderBytesSent is the total number of RTP header and padding bytes sent for this SSRC. This does not
 	// include the size of transport layer headers such as IP or UDP.
@@ -643,15 +639,9 @@ type OutboundRTPStreamStats struct {
 	// in FramesDecoded for inbound stream stats, and in FramesEncoded for outbound stream stats.
 	QPSum uint64 `json:"qpSum"`
 
-	// PacketsSent is the total number of RTP packets sent for this SSRC.
-	PacketsSent uint64 `json:"packetsSent"`
-
-	// BytesSent is the total number of bytes sent for this SSRC.
-	BytesSent uint64 `json:"bytesSent"`
-
 	// RemoteID is used for looking up the remote RemoteInboundRTPStreamStats object
 	// for the same SSRC.
-	RemoteID string `json:"remoteId"`
+	RemoteID string `json:"remoteId,omitempty"`
 
 	// LastPacketSentTimestamp represents the timestamp at which the last packet was
 	// sent for this SSRC. This differs from timestamp, which represents the time at
@@ -664,11 +654,6 @@ type OutboundRTPStreamStats struct {
 	// encoder and does not count the size of the IP or other transport layers like TCP or UDP.
 	// It is measured in bits per second and the bitrate is calculated over a 1 second window.
 	TargetBitrate float64 `json:"targetBitrate"`
-
-	// TotalEncodedBytesTarget is increased by the target frame size in bytes every time
-	// a frame has been encoded. The actual frame size may be bigger or smaller than this number.
-	// This value goes up every time framesEncoded goes up.
-	TotalEncodedBytesTarget uint64 `json:"totalEncodedBytesTarget"`
 
 	// FrameWidth represents the width of the last encoded frame. The resolution of the
 	// encoded frame may be lower than the media source. Before the first frame is encoded
@@ -779,69 +764,14 @@ func unmarshalOutboundRTPStreamStats(b []byte) (OutboundRTPStreamStats, error) {
 // PeerConnection object. It is measured at the remote endpoint and reported in an RTCP
 // Receiver Report (RR) or RTCP Extended Report (XR).
 type RemoteInboundRTPStreamStats struct {
-	// Timestamp is the timestamp associated with this object.
-	Timestamp StatsTimestamp `json:"timestamp"`
-
-	// Type is the object's StatsType
-	Type StatsType `json:"type"`
-
-	// ID is a unique id that is associated with the component inspected to produce
-	// this Stats object. Two Stats objects will have the same ID if they were produced
-	// by inspecting the same underlying object.
-	ID string `json:"id"`
-
-	// SSRC is the 32-bit unsigned integer value used to identify the source of the
-	// stream of RTP packets that this stats object concerns.
-	SSRC SSRC `json:"ssrc"`
-
-	// Kind is either "audio" or "video"
-	Kind string `json:"kind"`
-
-	// It is a unique identifier that is associated to the object that was inspected
-	// to produce the TransportStats associated with this RTP stream.
-	TransportID string `json:"transportId"`
-
-	// CodecID is a unique identifier that is associated to the object that was inspected
-	// to produce the CodecStats associated with this RTP stream.
-	CodecID string `json:"codecId"`
-
-	// FIRCount counts the total number of Full Intra Request (FIR) packets received
-	// by the sender. This metric is only valid for video and is sent by receiver.
-	FIRCount uint32 `json:"firCount"`
-
-	// PLICount counts the total number of Picture Loss Indication (PLI) packets
-	// received by the sender. This metric is only valid for video and is sent by receiver.
-	PLICount uint32 `json:"pliCount"`
-
-	// NACKCount counts the total number of Negative ACKnowledgement (NACK) packets
-	// received by the sender and is sent by receiver.
-	NACKCount uint32 `json:"nackCount"`
-
-	// QPSum is the sum of the QP values of frames passed. The count of frames is
-	// in FramesDecoded for inbound stream stats, and in FramesEncoded for outbound stream stats.
-	QPSum uint64 `json:"qpSum"`
-
-	// PacketsReceived is the total number of RTP packets received for this SSRC.
-	PacketsReceived uint64 `json:"packetsReceived"`
-
-	// PacketsLost is the total number of RTP packets lost for this SSRC. Note that
-	// because of how this is estimated, it can be negative if more packets are received than sent.
-	PacketsLost int64 `json:"packetsLost"`
-
-	// Jitter is the packet jitter measured in seconds for this SSRC
-	Jitter float64 `json:"jitter"`
-
-	// PacketsDiscarded is the cumulative number of RTP packets discarded by the jitter
-	// buffer due to late or early-arrival, i.e., these packets are not played out.
-	// RTP packets discarded due to packet duplication are not reported in this metric.
-	PacketsDiscarded uint32 `json:"packetsDiscarded"`
+	ReceivedRTPStreamStats
 
 	// LocalID is used for looking up the local OutboundRTPStreamStats object for the same SSRC.
 	LocalID string `json:"localId"`
 
 	// RoundTripTime is the estimated round trip time for this SSRC based on the
 	// RTCP timestamps in the RTCP Receiver Report (RR) and measured in seconds.
-	RoundTripTime float64 `json:"roundTripTime"`
+	RoundTripTime float64 `json:"roundTripTime,omitempty"`
 
 	// TotalRoundTripTime represents the cumulative sum of all round trip time measurements
 	// in seconds since the beginning of the session. The individual round trip time is calculated
@@ -876,53 +806,7 @@ func unmarshalRemoteInboundRTPStreamStats(b []byte) (RemoteInboundRTPStreamStats
 // PeerConnection object. It is measured at the remote endpoint and reported in an
 // RTCP Sender Report (SR).
 type RemoteOutboundRTPStreamStats struct {
-	// Timestamp is the timestamp associated with this object.
-	Timestamp StatsTimestamp `json:"timestamp"`
-
-	// Type is the object's StatsType
-	Type StatsType `json:"type"`
-
-	// ID is a unique id that is associated with the component inspected to produce
-	// this Stats object. Two Stats objects will have the same ID if they were produced
-	// by inspecting the same underlying object.
-	ID string `json:"id"`
-
-	// SSRC is the 32-bit unsigned integer value used to identify the source of the
-	// stream of RTP packets that this stats object concerns.
-	SSRC SSRC `json:"ssrc"`
-
-	// Kind is either "audio" or "video"
-	Kind string `json:"kind"`
-
-	// It is a unique identifier that is associated to the object that was inspected
-	// to produce the TransportStats associated with this RTP stream.
-	TransportID string `json:"transportId"`
-
-	// CodecID is a unique identifier that is associated to the object that was inspected
-	// to produce the CodecStats associated with this RTP stream.
-	CodecID string `json:"codecId"`
-
-	// FIRCount counts the total number of Full Intra Request (FIR) packets received
-	// by the sender. This metric is only valid for video and is sent by receiver.
-	FIRCount uint32 `json:"firCount"`
-
-	// PLICount counts the total number of Picture Loss Indication (PLI) packets
-	// received by the sender. This metric is only valid for video and is sent by receiver.
-	PLICount uint32 `json:"pliCount"`
-
-	// NACKCount counts the total number of Negative ACKnowledgement (NACK) packets
-	// received by the sender and is sent by receiver.
-	NACKCount uint32 `json:"nackCount"`
-
-	// QPSum is the sum of the QP values of frames passed. The count of frames is
-	// in FramesDecoded for inbound stream stats, and in FramesEncoded for outbound stream stats.
-	QPSum uint64 `json:"qpSum"`
-
-	// PacketsSent is the total number of RTP packets sent for this SSRC.
-	PacketsSent uint64 `json:"packetsSent"`
-
-	// BytesSent is the total number of bytes sent for this SSRC.
-	BytesSent uint64 `json:"bytesSent"`
+	SentRTPStreamStats
 
 	// LocalID is used for looking up the local InboundRTPStreamStats object for the same SSRC.
 	LocalID string `json:"localId"`
@@ -943,7 +827,7 @@ type RemoteOutboundRTPStreamStats struct {
 	// The Calculation of the round trip time is defined in section 4.5. of [RFC3611].
 	// Does not exist if the latest SR does not contain the DLRR report block, or if the last RR timestamp
 	// in the DLRR report block is zero, or if the delay since last RR value in the DLRR report block is zero.
-	RoundTripTime float64 `json:"roundTripTime"`
+	RoundTripTime float64 `json:"roundTripTime,omitempty"`
 
 	// TotalRoundTripTime represents the cumulative sum of all round trip time measurements in seconds
 	// since the beginning of the session. The individual round trip time is calculated based on the DLRR

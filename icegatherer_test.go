@@ -74,6 +74,40 @@ func TestNewICEGatherer_Success(t *testing.T) {
 	assert.NoError(t, gatherer.Close())
 }
 
+func TestICEGatherer_InternalHandlers(t *testing.T) {
+	lim := test.TimeOut(time.Second * 20)
+	defer lim.Stop()
+
+	report := test.CheckRoutines(t)
+	defer report()
+
+	gatherer, err := NewAPI().NewICEGatherer(ICEGatherOptions{})
+	require.NoError(t, err)
+
+	var states, internalStates []ICEGathererState
+	gatherer.OnStateChange(func(s ICEGathererState) { states = append(states, s) })
+	gatherer.internalOnStateChangeHandler.Store(func(s ICEGathererState) { internalStates = append(internalStates, s) })
+
+	var candidates, internalCandidates int
+	gatherFinished := make(chan struct{})
+	gatherer.OnLocalCandidate(func(*ICECandidate) { candidates++ })
+	gatherer.internalOnLocalCandidateHandler.Store(func(c *ICECandidate) {
+		internalCandidates++
+		if c == nil {
+			close(gatherFinished)
+		}
+	})
+
+	require.NoError(t, gatherer.Gather())
+	<-gatherFinished
+
+	assert.Equal(t, candidates, internalCandidates)
+	assert.Equal(t, states, internalStates)
+	assert.Equal(t, []ICEGathererState{ICEGathererStateGathering, ICEGathererStateComplete}, internalStates)
+
+	require.NoError(t, gatherer.Close())
+}
+
 func TestICEGatherer_UDPMuxSrflx(t *testing.T) {
 	report := test.CheckRoutines(t)
 	defer report()
@@ -1329,10 +1363,15 @@ func TestICEGatherer_DisableActiveTCP(t *testing.T) { //nolint:cyclop
 			assert.NoError(t, err)
 			assert.NoError(t, agent.AddRemoteCandidate(c))
 
+			timeout := 3 * time.Second
+			if tt.disableActive {
+				timeout = 500 * time.Millisecond
+			}
+
 			select {
 			case <-accepted:
 				assert.False(t, tt.disableActive, "active TCP dialed despite being disabled")
-			case <-time.After(3 * time.Second):
+			case <-time.After(timeout):
 				assert.True(t, tt.disableActive, "expected active TCP dial when enabled")
 			}
 		})
