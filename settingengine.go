@@ -95,6 +95,7 @@ type SettingEngine struct {
 		minCwnd              uint32
 		fastRtxWnd           uint32
 		cwndCAStep           uint32
+		enableZeroChecksum   bool
 		enableSnap           bool
 	}
 	sdpMediaLevelFingerprints                 bool
@@ -617,6 +618,11 @@ func (e *SettingEngine) SetDTLSKeyLogWriter(writer io.Writer) {
 // Leave this 0 for the default maxReceiveBufferSize.
 func (e *SettingEngine) SetSCTPMaxReceiveBufferSize(maxReceiveBufferSize uint32) {
 	e.sctp.maxReceiveBufferSize = maxReceiveBufferSize
+}
+
+// EnableSCTPZeroChecksum advertises that SCTP can receive zero checksums over DTLS. It defaults to false.
+func (e *SettingEngine) EnableSCTPZeroChecksum(isEnabled bool) {
+	e.sctp.enableZeroChecksum = isEnabled
 }
 
 // EnableSCTPSnap enables the use of the SCTP SNAP connect optimization.
